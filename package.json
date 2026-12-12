@@ -1,0 +1,41 @@
+{
+  "name": "porthop",
+  "version": "1.0.0",
+  "description": "A minimal, self-hosted ngrok-style tunnel: one VPS, one dependency (ws).",
+  "type": "module",
+  "bin": {
+    "porthop": "bin/porthop.js"
+  },
+  "files": [
+    "bin/",
+    "src/",
+    "tokens.example.json"
+  ],
+  "engines": {
+    "node": ">=20.0.0"
+  },
+  "scripts": {
+    "start": "node bin/porthop.js",
+    "test": "node --test"
+  },
+  "keywords": [
+    "tunnel",
+    "ngrok",
+    "reverse-proxy",
+    "websocket",
+    "self-hosted"
+  ],
+  "author": "nopeion",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/nopeion/porthop.git"
+  },
+  "bugs": {
+    "url": "https://github.com/nopeion/porthop/issues"
+  },
+  "homepage": "https://github.com/nopeion/porthop#readme",
+  "dependencies": {
+    "ws": "8.23.2"
+  }
+}

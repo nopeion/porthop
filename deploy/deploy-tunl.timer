@@ -1,0 +1,11 @@
+[Unit]
+Description=Check tunl main for new commits every minute
+
+[Timer]
+OnBootSec=2min
+OnUnitInactiveSec=60s
+AccuracySec=15s
+Unit=deploy-tunl.service
+
+[Install]
+WantedBy=timers.target

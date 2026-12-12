@@ -1,0 +1,13 @@
+{
+  "schema_version": 1,
+  "tokens": {
+    "dd2f639ac41d71b4b5594dd28ead9f34a2c19e0e60a37ce1ede15a42f39b7a08": {
+      "name": "alice",
+      "subdomain": "myapp"
+    },
+    "e5f2d0f79bd40a155038b1c50dfdb88a40cc3b74159dbe269a5023d9c0c6f601": {
+      "name": "preview-bot",
+      "allowed_subdomains": ["preview", "staging", "demo"]
+    }
+  }
+}

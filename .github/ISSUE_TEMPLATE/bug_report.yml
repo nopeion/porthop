@@ -1,0 +1,54 @@
+name: Bug report
+description: Something in porthop does not work as expected
+labels: [bug]
+body:
+  - type: markdown
+    attributes:
+      value: Security problems go through the private report form instead; see SECURITY.md.
+  - type: dropdown
+    id: area
+    attributes:
+      label: Where does it happen?
+      options:
+        - Client (porthop http)
+        - Server (porthop server)
+        - Owner panel (/_admin)
+        - Installer (deploy/install.sh)
+        - Other
+    validations:
+      required: true
+  - type: textarea
+    id: what
+    attributes:
+      label: What happened?
+      description: What you did, what you expected, and what happened instead.
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to reproduce
+      placeholder: |
+        1. porthop http 3000
+        2. curl https://<subdomain>.tunnel.example.com/
+        3. ...
+  - type: input
+    id: version
+    attributes:
+      label: porthop version
+      description: Output of `porthop --version`
+    validations:
+      required: true
+  - type: input
+    id: environment
+    attributes:
+      label: Node.js version and OS
+      placeholder: Node 24.1.0 on Windows 11
+    validations:
+      required: true
+  - type: textarea
+    id: logs
+    attributes:
+      label: Logs
+      description: Client or server output. Remove auth tokens and private hostnames first.
+      render: text

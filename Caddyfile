@@ -1,0 +1,55 @@
+# porthop Caddyfile
+# Deploy to /etc/caddy/Caddyfile on your VPS.
+#
+# Caddy terminates TLS; the porthop server listens on plain HTTP :8080.
+#
+# ---------------------------------------------------------------------------
+# Build Caddy with the Cloudflare DNS-01 plugin (needed for the wildcard cert
+# that covers *.tunnel.example.com):
+#
+#   # on a build box (or the VPS itself if it has Go):
+#   xcaddy build --with github.com/caddy-dns/cloudflare@latest
+#   sudo mv caddy /usr/local/bin/caddy
+#   sudo chown root:root /usr/local/bin/caddy && sudo chmod 0755 /usr/local/bin/caddy
+#
+# Create a Cloudflare API token scoped to the zone tunnel.example.com with
+# Zone:Read + DNS:Edit, then export it for the caddy service:
+#
+#   # e.g. in the systemd override for Caddy:
+#   CLOUDFLARE_API_TOKEN=xxxxxxxxxxxxxxxx
+#
+# DNS: A record for tunnel.example.com and an A record for *.tunnel.example.com,
+# both pointing at the VPS IPv4 (and AAAA for IPv6 if you have it).
+# ---------------------------------------------------------------------------
+
+tunnel.example.com, *.tunnel.example.com {
+	tls {
+		dns cloudflare {env.CLOUDFLARE_API_TOKEN}
+		resolvers 1.1.1.1
+	}
+	reverse_proxy localhost:8080
+}
+
+# ---------------------------------------------------------------------------
+# Alternative: on-demand TLS instead of a wildcard cert. Each subdomain gets
+# its own certificate the first time it is requested, but only while a live
+# tunnel answers the "ask" check. The porthop server exposes
+#   GET http://127.0.0.1:8081/_ask?domain=<host>
+# which returns 200 only when <host> maps to a currently registered tunnel.
+#
+# tunnel.example.com {
+#     tls {
+#         dns cloudflare {env.CLOUDFLARE_API_TOKEN}
+#     }
+#     reverse_proxy localhost:8080
+# }
+#
+# https:// {
+#     tls {
+#         on_demand_tls {
+#             ask http://127.0.0.1:8081/_ask
+#         }
+#     }
+#     reverse_proxy localhost:8080
+# }
+# ---------------------------------------------------------------------------
