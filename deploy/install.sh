@@ -1,190 +1,305 @@
 #!/usr/bin/env bash
+# porthop installer for an Ubuntu 22.04 or 24.04 server.
+#
+#   curl -fsSL https://raw.githubusercontent.com/nopeion/porthop/main/deploy/install.sh \
+#     | sudo bash -s -- --domain tunnel.example.com --email you@example.com
+#
+# It installs Node.js and porthop under /opt/porthop, points <domain> and
+# *.<domain> at this server through Cloudflare DNS, gets a wildcard
+# certificate, configures Nginx and systemd, and prints your first auth key.
+# Run it again to upgrade. --uninstall removes it and keeps keys and the
+# certificate.
 set -Eeuo pipefail
-umask 077
+umask 022
 
-fail() { printf 'porthop installer: %s\n' "$1" >&2; exit 1; }
-
-[[ ${EUID:-$(id -u)} -eq 0 ]] || fail 'run with sudo or as root'
-[[ -r /etc/os-release ]] || fail 'cannot identify operating system'
-. /etc/os-release
-[[ "$ID" == ubuntu && "$VERSION_ID" == 24.04 ]] || fail 'initial installer supports Ubuntu 24.04 LTS only'
-[[ "$(uname -m)" == x86_64 ]] || fail 'initial installer supports x86_64 only'
-
-DOMAIN=${PORTHOP_DOMAIN:-}
-EMAIL=${PORTHOP_EMAIL:-}
-if [[ -z "$DOMAIN" ]]; then read -r -p 'Tunnel base domain (for example tunnel.example.com): ' DOMAIN; fi
-if [[ -z "$EMAIL" ]]; then read -r -p 'Let’s Encrypt email: ' EMAIL; fi
-DOMAIN=${DOMAIN,,}
-[[ "$DOMAIN" =~ ^([a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}$ ]] || fail 'PORTHOP_DOMAIN must be a hostname without scheme or port'
-[[ "$EMAIL" =~ ^[^[:space:]@]+@[^[:space:]@]+\.[^[:space:]@]+$ ]] || fail 'PORTHOP_EMAIL must be a valid email address'
-
-command -v node >/dev/null || fail 'Node.js 20 or newer is required; install it before running this installer'
-command -v npm >/dev/null || fail 'npm is required'
-command -v systemctl >/dev/null || fail 'systemd is required'
-command -v getent >/dev/null || fail 'getent is required'
-command -v useradd >/dev/null || fail 'useradd is required'
-command -v groupadd >/dev/null || fail 'groupadd is required'
-command -v ss >/dev/null || fail 'iproute2 (ss) is required'
-command -v git >/dev/null || fail 'git is required'
-command -v tar >/dev/null || fail 'tar is required'
-command -v sha256sum >/dev/null || fail 'coreutils is required'
-command -v apt-get >/dev/null || fail 'apt-get is required'
-command -v curl >/dev/null || fail 'curl is required'
-command -v openssl >/dev/null || fail 'openssl is required'
-node -e 'if (Number(process.versions.node.split(".")[0]) < 20) process.exit(1)' || fail 'Node.js 20 or newer is required'
-getent ahosts "$DOMAIN" >/dev/null || fail "DNS for $DOMAIN is not resolving yet"
-getent ahosts "probe.$DOMAIN" >/dev/null || fail "wildcard DNS for *.$DOMAIN is not resolving yet"
-
+PROG='porthop installer'
 APP_ROOT=/opt/porthop
 DATA_DIR=/var/lib/porthop
 ETC_DIR=/etc/porthop
+STATE_FILE=$ETC_DIR/install.env
 SERVICE_FILE=/etc/systemd/system/porthop.service
-AVAILABLE="/etc/nginx/sites-available/porthop-$DOMAIN.conf"
-ENABLED="/etc/nginx/sites-enabled/porthop-$DOMAIN.conf"
-RENEW_HOOK="/etc/letsencrypt/renewal-hooks/deploy/porthop-$DOMAIN"
+WRAPPER=/usr/local/bin/porthop
+CF_INI=/etc/letsencrypt/porthop-cloudflare.ini
 MARKER='# managed by porthop installer'
-SOURCE_DIR=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)
+NODE_MAJOR=24
+NODE=$APP_ROOT/node/bin/node
 
-if [[ -f "$APP_ROOT/.porthop-managed" ]]; then
-  printf 'porthop is already installed at %s; use the configured update workflow\n' "$APP_ROOT"
-  exit 0
-fi
-[[ ! -L "$APP_ROOT" && ! -e "$APP_ROOT" ]] || fail "$APP_ROOT already exists and is not a porthop installer-managed directory"
-[[ ! -L "$SERVICE_FILE" && ! -e "$SERVICE_FILE" ]] || fail "$SERVICE_FILE already exists; refusing to replace an existing service"
-[[ ! -L "$AVAILABLE" && ! -e "$AVAILABLE" && ! -L "$ENABLED" && ! -e "$ENABLED" ]] || fail "an Nginx site already exists for $DOMAIN"
-[[ ! -L "$RENEW_HOOK" && ! -e "$RENEW_HOOK" ]] || fail "a Certbot renewal hook already exists at $RENEW_HOOK"
-if ss -H -ltn '( sport = :8080 )' | grep -q .; then fail 'port 8080 is already in use'; fi
-if ! command -v nginx >/dev/null; then
-  if ss -H -ltn '( sport = :80 or sport = :443 )' | grep -q .; then
-    fail 'ports 80/443 are occupied by another service; install Nginx manually and rerun'
-  fi
-  apt-get update
-  apt-get install -y nginx
-fi
-nginx -t >/dev/null 2>&1 || fail 'existing Nginx configuration is invalid; fix it before installing porthop'
-nginx_dump=$(nginx -T 2>&1)
-if printf '%s\n' "$nginx_dump" | awk '
-  /^[[:space:]]*stream[[:space:]]*\{/ { in_stream = 1 }
-  in_stream {
-    if (/listen[[:space:]].*443/) found = 1
-    line = $0
-    opens = gsub(/\{/, "", line)
-    closes = gsub(/\}/, "", line)
-    depth += opens - closes
-    if (depth == 0) in_stream = 0
-  }
-  END { exit !found }
-'; then
-  fail 'Nginx uses a stream listener on port 443; this installer requires direct HTTP TLS termination'
-fi
-if printf '%s\n' "$nginx_dump" | grep -Fq "$DOMAIN"; then
-  fail "an existing Nginx configuration already mentions $DOMAIN; resolve the conflict manually"
-fi
+DOMAIN=${PORTHOP_DOMAIN:-}
+EMAIL=${PORTHOP_EMAIL:-}
+PORT=${PORTHOP_PORT:-}
+PUBLIC_IP=${PORTHOP_PUBLIC_IP:-}
+PACKAGE=${PORTHOP_PACKAGE:-porthop@latest}
+CF_TOKEN=${PORTHOP_CLOUDFLARE_API_TOKEN:-}
+ACTION=install
 
-CERT="/etc/letsencrypt/live/$DOMAIN/fullchain.pem"
-KEY="/etc/letsencrypt/live/$DOMAIN/privkey.pem"
-CLOUDFLARE_CREDENTIALS=/etc/letsencrypt/cloudflare-porthop.ini
-CLOUDFLARE_TOKEN=${PORTHOP_CLOUDFLARE_API_TOKEN:-}
-if [[ ! -f "$CERT" || ! -f "$KEY" ]]; then
-  if [[ -z "$CLOUDFLARE_TOKEN" ]]; then
-    read -r -s -p 'Cloudflare DNS API token with zone DNS edit access: ' CLOUDFLARE_TOKEN
-    printf '\n'
-  fi
-  [[ -n "$CLOUDFLARE_TOKEN" && "$CLOUDFLARE_TOKEN" != *$'\n'* ]] || fail 'a valid Cloudflare DNS API token or an existing wildcard certificate is required'
-  if ! command -v certbot >/dev/null; then
-    apt-get update
-    apt-get install -y certbot
-  fi
-  if ! dpkg-query -W -f='${Status}' python3-certbot-dns-cloudflare 2>/dev/null | grep -q 'install ok installed'; then
-    command -v apt-get >/dev/null || fail 'apt-get is required to install the Cloudflare Certbot plugin'
-    apt-get update
-    apt-get install -y python3-certbot-dns-cloudflare
-  fi
-  [[ ! -L "$CLOUDFLARE_CREDENTIALS" ]] || fail 'Cloudflare credentials path must not be a symlink'
-  if [[ ! -f "$CLOUDFLARE_CREDENTIALS" ]]; then
-    credential_tmp=$(mktemp /etc/letsencrypt/.porthop-cloudflare.XXXXXXXX)
-    printf 'dns_cloudflare_api_token = %s\n' "$CLOUDFLARE_TOKEN" > "$credential_tmp"
-    chmod 600 "$credential_tmp"
-    mv "$credential_tmp" "$CLOUDFLARE_CREDENTIALS"
-  fi
-  chown root:root "$CLOUDFLARE_CREDENTIALS"
-  chmod 600 "$CLOUDFLARE_CREDENTIALS"
-  certbot certonly --non-interactive --agree-tos --email "$EMAIL" \
-    --dns-cloudflare --dns-cloudflare-credentials "$CLOUDFLARE_CREDENTIALS" \
-    --dns-cloudflare-propagation-seconds 60 -d "$DOMAIN" -d "*.$DOMAIN"
-fi
-[[ -f "$CERT" && -f "$KEY" ]] || fail 'wildcard certificate was not issued'
+STARTED=0
+COMPLETED=0
+BUILD_DIR=''
+RELEASE=''
+REVISION=''
+PREV_RELEASE=''
+PREV_NODE=''
+PREV_REVISION_ENV=''
 
-install_started=0
-rollback() {
-  status=$?
-  trap - EXIT
-  if [[ "$install_started" == 1 && "$status" -ne 0 ]]; then
-    systemctl stop porthop >/dev/null 2>&1 || true
-    systemctl disable porthop >/dev/null 2>&1 || true
-    rm -f "$ENABLED" "$AVAILABLE" "$SERVICE_FILE" "$RENEW_HOOK"
-    rm -rf -- "$APP_ROOT"
-    systemctl daemon-reload >/dev/null 2>&1 || true
-    if nginx -t >/dev/null 2>&1; then systemctl reload nginx >/dev/null 2>&1 || true; fi
-  fi
-  exit "$status"
+usage() {
+  cat <<'USAGE'
+Usage: install.sh [--domain <host>] [--email <address>] [options]
+
+  --domain <host>     base domain; tunnels get <name>.<host>
+  --email <address>   Let's Encrypt account email
+  --ip <ipv4>         public IPv4 for the DNS records (detected if omitted)
+  --port <port>       local port for the porthop server (default 8080)
+  --package <spec>    npm package to install (default porthop@latest)
+  --uninstall         remove porthop; keys, admin password and certificate stay
+  -h, --help          show this help
+
+Missing values are asked for on the terminal. The Cloudflare API token comes
+from PORTHOP_CLOUDFLARE_API_TOKEN or is asked for without echo; it needs
+Zone:Read and DNS:Edit on the domain's zone. It is only needed when there is
+no certificate in /etc/letsencrypt/live/<domain>/ yet.
+
+Running the installer again upgrades an existing installation.
+USAGE
 }
-trap rollback EXIT
-install_started=1
 
-if ! getent group porthop >/dev/null; then groupadd --system porthop; fi
-if ! id porthop >/dev/null 2>&1; then useradd --system --gid porthop --shell /usr/sbin/nologin --home-dir "$DATA_DIR" --no-create-home porthop; fi
-if [[ -L "$DATA_DIR" || ( -e "$DATA_DIR" && ! -d "$DATA_DIR" ) ]]; then fail "invalid data directory: $DATA_DIR"; fi
-if [[ ! -e "$DATA_DIR" ]]; then install -d -m 750 -o porthop -g porthop "$DATA_DIR"; fi
-[[ "$(stat -c '%U:%G' "$DATA_DIR")" == 'porthop:porthop' ]] || fail "$DATA_DIR must be owned by porthop:porthop"
-if [[ -L "$DATA_DIR/tokens.json" || ( -e "$DATA_DIR/tokens.json" && ! -f "$DATA_DIR/tokens.json" ) ]]; then
-  fail "invalid tokens file: $DATA_DIR/tokens.json"
-fi
-if [[ ! -f "$DATA_DIR/tokens.json" ]]; then
-  printf '{"schema_version":1,"tokens":{}}\n' > "$DATA_DIR/tokens.json"
-  chown porthop:porthop "$DATA_DIR/tokens.json"
-  chmod 600 "$DATA_DIR/tokens.json"
-else
-  [[ "$(stat -c '%U:%G' "$DATA_DIR/tokens.json")" == 'porthop:porthop' ]] || fail 'existing tokens file must be owned by porthop:porthop'
-  chmod 600 "$DATA_DIR/tokens.json"
-fi
-if [[ -L "$ETC_DIR" || ( -e "$ETC_DIR" && ! -d "$ETC_DIR" ) ]]; then fail "invalid configuration directory: $ETC_DIR"; fi
-if [[ ! -e "$ETC_DIR" ]]; then install -d -m 750 -o root -g porthop "$ETC_DIR"; fi
-if [[ -L "$ETC_DIR/admin.env" || ( -e "$ETC_DIR/admin.env" && ! -f "$ETC_DIR/admin.env" ) ]]; then
-  fail "invalid admin password file: $ETC_DIR/admin.env"
-fi
-if [[ ! -f "$ETC_DIR/admin.env" ]]; then
-  admin_tmp=$(mktemp "$ETC_DIR/.admin.env.XXXXXXXX")
-  printf 'PORTHOP_ADMIN_PASSWORD=%s\n' "$(openssl rand -hex 32)" > "$admin_tmp"
-  chown root:porthop "$admin_tmp"
-  chmod 640 "$admin_tmp"
-  mv "$admin_tmp" "$ETC_DIR/admin.env"
-fi
-grep -q '^PORTHOP_ADMIN_PASSWORD=.' "$ETC_DIR/admin.env" || fail "$ETC_DIR/admin.env must define PORTHOP_ADMIN_PASSWORD"
-chown root:porthop "$ETC_DIR/admin.env"
-chmod 640 "$ETC_DIR/admin.env"
+fail() { printf '%s: %s\n' "$PROG" "$1" >&2; exit 1; }
+say() { printf '==> %s\n' "$1"; }
+have_tty() { { : </dev/tty; } 2>/dev/null; }
 
-revision=$(git -C "$SOURCE_DIR" rev-parse HEAD)
-install -d -m 755 "$APP_ROOT" "$APP_ROOT/releases"
-release="$APP_ROOT/releases/$revision"
-if [[ ! -f "$release/.build-complete" ]]; then
-  build_dir=$(mktemp -d "$APP_ROOT/releases/.build-XXXXXXXX")
-  git -C "$SOURCE_DIR" archive "$revision" | tar -x -C "$build_dir"
-  (cd "$build_dir" && npm ci --omit=dev --ignore-scripts --no-audit --no-fund)
-  printf '%s\n' "$revision" > "$build_dir/.revision"
-  touch "$build_dir/.build-complete"
-  chown -R root:root "$build_dir"
-  chmod -R a+rX "$build_dir"
-  chmod 755 "$build_dir"
-  mv "$build_dir" "$release"
-fi
-ln -sfn "$release" "$APP_ROOT/current"
-printf 'PORTHOP_REVISION=%s\n' "$revision" > "$APP_ROOT/.revision.env.next"
-mv -f "$APP_ROOT/.revision.env.next" "$APP_ROOT/.revision.env"
-touch "$APP_ROOT/.porthop-managed"
+# ask VAR "question" [secret]: reads from the terminal even under curl | bash.
+ask() {
+  local answer=''
+  have_tty || return 0
+  if [[ -n ${3:-} ]]; then
+    read -r -s -p "$2" answer </dev/tty || true
+    printf '\n' >&2
+  else
+    read -r -p "$2" answer </dev/tty || true
+  fi
+  printf -v "$1" '%s' "$answer"
+}
 
-NODE_BIN=$(command -v node)
-cat > "$SERVICE_FILE" <<UNIT
+need_value() {
+  [[ $# -ge 2 && -n $2 ]] || fail "$1 needs a value"
+}
+
+apt_install() {
+  local missing=() package
+  for package in "$@"; do
+    dpkg-query -W -f='${Status}' "$package" 2>/dev/null | grep -q 'install ok installed' || missing+=("$package")
+  done
+  ((${#missing[@]})) || return 0
+  say "installing ${missing[*]}"
+  DEBIAN_FRONTEND=noninteractive apt-get update -qq </dev/null
+  DEBIAN_FRONTEND=noninteractive apt-get install -y -qq "${missing[@]}" </dev/null >/dev/null
+}
+
+# Atomic symlink switch.
+point() {
+  ln -sfn "$1" "$2.next"
+  mv -Tf "$2.next" "$2"
+}
+
+remove_if_managed() {
+  local file
+  for file in "$@"; do
+    if [[ -f $file && ! -L $file ]] && grep -qF "$MARKER" "$file"; then rm -f "$file"; fi
+  done
+}
+
+parse_args() {
+  while (($#)); do
+    case $1 in
+      --domain) need_value "$@"; DOMAIN=$2; shift 2 ;;
+      --email) need_value "$@"; EMAIL=$2; shift 2 ;;
+      --ip) need_value "$@"; PUBLIC_IP=$2; shift 2 ;;
+      --port) need_value "$@"; PORT=$2; shift 2 ;;
+      --package) need_value "$@"; PACKAGE=$2; shift 2 ;;
+      --uninstall) ACTION=uninstall; shift ;;
+      -h | --help) usage; exit 0 ;;
+      *) fail "unknown option: $1 (see --help)" ;;
+    esac
+  done
+}
+
+check_system() {
+  [[ ${EUID:-$(id -u)} -eq 0 ]] || fail 'run it as root, for example: curl -fsSL <url> | sudo bash -s -- --domain <host>'
+  [[ -r /etc/os-release ]] || fail 'cannot identify the operating system'
+  # shellcheck source=/dev/null
+  . /etc/os-release
+  case "${ID:-}:${VERSION_ID:-}" in
+    ubuntu:22.04 | ubuntu:24.04) ;;
+    *) fail "this installer supports Ubuntu 22.04 and 24.04 (found ${PRETTY_NAME:-an unknown system})" ;;
+  esac
+  case $(uname -m) in
+    x86_64) NODE_ARCH=x64 ;;
+    aarch64) NODE_ARCH=arm64 ;;
+    *) fail "unsupported CPU architecture: $(uname -m)" ;;
+  esac
+  command -v systemctl >/dev/null || fail 'systemd is required'
+  exec 9>/run/lock/porthop-install.lock
+  flock -n 9 || fail 'another porthop installer is already running'
+}
+
+load_state() {
+  if [[ -f $STATE_FILE ]]; then
+    local installed_domain installed_port
+    installed_domain=$(sed -n 's/^DOMAIN=//p' "$STATE_FILE")
+    installed_port=$(sed -n 's/^PORT=//p' "$STATE_FILE")
+    [[ -n $installed_domain ]] || fail "$STATE_FILE is damaged; run with --uninstall and install again"
+    if [[ -n $DOMAIN && ${DOMAIN,,} != "$installed_domain" ]]; then
+      fail "porthop is installed for $installed_domain; run --uninstall first to change the domain"
+    fi
+    DOMAIN=$installed_domain
+    PORT=${installed_port:-8080}
+    [[ $ACTION == uninstall ]] || ACTION=upgrade
+  elif [[ $ACTION == uninstall ]]; then
+    fail 'porthop was not installed by this installer'
+  fi
+}
+
+set_paths() {
+  CERT=/etc/letsencrypt/live/$DOMAIN/fullchain.pem
+  KEY=/etc/letsencrypt/live/$DOMAIN/privkey.pem
+  AVAILABLE=/etc/nginx/sites-available/porthop-$DOMAIN.conf
+  ENABLED=/etc/nginx/sites-enabled/porthop-$DOMAIN.conf
+  RENEW_HOOK=/etc/letsencrypt/renewal-hooks/deploy/porthop-$DOMAIN
+}
+
+collect_inputs() {
+  [[ -n $DOMAIN ]] || ask DOMAIN 'Base domain for tunnels (for example tunnel.example.com): '
+  [[ -n $DOMAIN ]] || fail 'a domain is required: --domain tunnel.example.com'
+  DOMAIN=${DOMAIN,,}
+  [[ $DOMAIN =~ ^([a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}$ ]] || fail "\"$DOMAIN\" is not a hostname (leave out the scheme and port)"
+  PORT=${PORT:-8080}
+  if ! [[ $PORT =~ ^[0-9]{1,5}$ ]] || ((PORT < 1 || PORT > 65535)); then fail '--port must be between 1 and 65535'; fi
+  set_paths
+  if [[ ! -f $CERT || ! -f $KEY ]]; then
+    [[ -n $CF_TOKEN ]] || ask CF_TOKEN 'Cloudflare API token with Zone:Read and DNS:Edit (input hidden): ' secret
+    [[ -n $CF_TOKEN ]] || fail "a Cloudflare API token is needed for the wildcard certificate (or put a certificate in /etc/letsencrypt/live/$DOMAIN/)"
+    [[ $CF_TOKEN != *[[:space:]]* ]] || fail 'the Cloudflare API token must not contain whitespace'
+    [[ -n $EMAIL ]] || ask EMAIL "Email for Let's Encrypt notices: "
+    [[ $EMAIL =~ ^[^[:space:]@]+@[^[:space:]@]+\.[^[:space:]@]+$ ]] || fail "a valid --email is required for Let's Encrypt"
+  fi
+}
+
+preflight() {
+  [[ ! -e $SERVICE_FILE ]] || fail "$SERVICE_FILE already exists; refusing to replace it"
+  [[ ! -e $APP_ROOT ]] || fail "$APP_ROOT already exists and was not installed by this installer"
+  [[ ! -e $AVAILABLE && ! -L $ENABLED ]] || fail "an Nginx site for $DOMAIN already exists"
+  [[ ! -e $RENEW_HOOK ]] || fail "a Certbot renewal hook already exists at $RENEW_HOOK"
+  if ss -H -ltn "( sport = :$PORT )" | grep -q .; then fail "port $PORT is in use; choose another with --port"; fi
+  if ! command -v nginx >/dev/null; then
+    if ss -H -ltn '( sport = :80 or sport = :443 )' | grep -q .; then
+      fail 'ports 80/443 are used by another web server; put Nginx in front of it or free the ports'
+    fi
+    return 0
+  fi
+  nginx -t >/dev/null 2>&1 || fail 'the existing Nginx configuration is invalid; fix it first'
+  local dump
+  dump=$(nginx -T 2>/dev/null)
+  if printf '%s\n' "$dump" | awk '
+    /^[[:space:]]*stream[[:space:]]*\{/ { in_stream = 1 }
+    in_stream {
+      if (/listen[[:space:]].*443/) found = 1
+      line = $0
+      opens = gsub(/\{/, "", line)
+      closes = gsub(/\}/, "", line)
+      depth += opens - closes
+      if (depth == 0) in_stream = 0
+    }
+    END { exit !found }
+  '; then
+    fail 'Nginx has a stream listener on port 443; this installer needs Nginx to terminate TLS itself'
+  fi
+  if printf '%s\n' "$dump" | grep -Fq "$DOMAIN"; then
+    fail "the Nginx configuration already mentions $DOMAIN; resolve that first"
+  fi
+}
+
+install_node() {
+  local base=https://nodejs.org/dist/latest-v$NODE_MAJOR.x sums file sha version dir tmp
+  sums=$(curl -fsSL "$base/SHASUMS256.txt") || fail 'could not reach nodejs.org'
+  file=$(printf '%s\n' "$sums" | grep -oE "node-v[0-9]+\.[0-9]+\.[0-9]+-linux-$NODE_ARCH\.tar\.xz$" | head -1)
+  [[ -n $file ]] || fail "no Node.js $NODE_MAJOR build found for linux-$NODE_ARCH"
+  sha=$(printf '%s\n' "$sums" | awk -v f="$file" '$2 == f { print $1 }')
+  version=${file#node-}
+  version=${version%%-linux-*}
+  dir=$APP_ROOT/runtime/node-$version-$NODE_ARCH
+  if [[ ! -x $dir/bin/node ]]; then
+    say "installing Node.js $version"
+    tmp=$(mktemp -d)
+    curl -fsSL "$base/$file" -o "$tmp/$file" || fail 'Node.js download failed'
+    printf '%s  %s\n' "$sha" "$tmp/$file" | sha256sum -c --quiet - || fail 'the Node.js download did not match its checksum'
+    install -d -m 755 "$dir"
+    tar -xJf "$tmp/$file" -C "$dir" --strip-components=1 --no-same-owner
+    rm -rf -- "$tmp"
+  fi
+  point "$dir" "$APP_ROOT/node"
+}
+
+install_release() {
+  local release_id pkg_dir version
+  release_id=$(date -u +%Y%m%dT%H%M%SZ)
+  install -d -m 755 "$APP_ROOT/releases"
+  BUILD_DIR=$(mktemp -d "$APP_ROOT/releases/.build-XXXXXXXX")
+  say "installing $PACKAGE"
+  (cd "$BUILD_DIR" && PATH="$APP_ROOT/node/bin:$PATH" npm install --prefix "$BUILD_DIR" \
+    --omit=dev --ignore-scripts --no-audit --no-fund --loglevel=error "$PACKAGE" </dev/null >/dev/null) \
+    || fail "npm could not install $PACKAGE"
+  pkg_dir=$BUILD_DIR/node_modules/porthop
+  [[ -f $pkg_dir/bin/porthop.js ]] || fail "$PACKAGE is not the porthop package"
+  version=$("$NODE" -p 'require(process.argv[1]).version' "$pkg_dir/package.json")
+  chown -R root:root "$BUILD_DIR"
+  chmod -R a+rX "$BUILD_DIR"
+  RELEASE=$APP_ROOT/releases/$release_id
+  mv -T "$BUILD_DIR" "$RELEASE"
+  BUILD_DIR=''
+  PKG_VERSION=$version
+  REVISION=$version-$release_id
+}
+
+setup_accounts() {
+  getent group porthop >/dev/null || groupadd --system porthop
+  id porthop >/dev/null 2>&1 || useradd --system --gid porthop --shell /usr/sbin/nologin --home-dir "$DATA_DIR" --no-create-home porthop
+  if [[ -L $DATA_DIR || (-e $DATA_DIR && ! -d $DATA_DIR) ]]; then fail "invalid data directory: $DATA_DIR"; fi
+  install -d -m 750 -o porthop -g porthop "$DATA_DIR"
+  local tokens=$DATA_DIR/tokens.json
+  if [[ -L $tokens || (-e $tokens && ! -f $tokens) ]]; then fail "invalid tokens file: $tokens"; fi
+  [[ -f $tokens ]] || printf '{"schema_version":1,"tokens":{}}\n' >"$tokens"
+  chown porthop:porthop "$tokens"
+  chmod 600 "$tokens"
+  if [[ -L $ETC_DIR || (-e $ETC_DIR && ! -d $ETC_DIR) ]]; then fail "invalid configuration directory: $ETC_DIR"; fi
+  install -d -m 750 -o root -g porthop "$ETC_DIR"
+  local admin=$ETC_DIR/admin.env
+  if [[ ! -f $admin ]]; then
+    (umask 077 && printf 'PORTHOP_ADMIN_PASSWORD=%s\n' "$(openssl rand -hex 32)" >"$admin")
+  fi
+  grep -q '^PORTHOP_ADMIN_PASSWORD=.' "$admin" || fail "$admin must define PORTHOP_ADMIN_PASSWORD"
+  chown root:porthop "$admin"
+  chmod 640 "$admin"
+}
+
+issue_certificate() {
+  say "pointing $DOMAIN and *.$DOMAIN at this server (Cloudflare DNS)"
+  CLOUDFLARE_API_TOKEN=$CF_TOKEN PORTHOP_DOMAIN=$DOMAIN PORTHOP_PUBLIC_IP=$PUBLIC_IP \
+    "$NODE" "$RELEASE/node_modules/porthop/src/cloudflare-dns.js" </dev/null \
+    || fail 'could not update the Cloudflare DNS records'
+  apt_install certbot python3-certbot-dns-cloudflare
+  install -d -m 755 /etc/letsencrypt
+  (umask 077 && printf 'dns_cloudflare_api_token = %s\n' "$CF_TOKEN" >"$CF_INI")
+  chmod 600 "$CF_INI"
+  say "requesting a wildcard certificate for $DOMAIN from Let's Encrypt"
+  certbot certonly --non-interactive --agree-tos --email "$EMAIL" \
+    --dns-cloudflare --dns-cloudflare-credentials "$CF_INI" \
+    --dns-cloudflare-propagation-seconds 30 \
+    -d "$DOMAIN" -d "*.$DOMAIN" </dev/null >/dev/null \
+    || fail 'certbot could not issue the certificate (see /var/log/letsencrypt/letsencrypt.log)'
+  [[ -f $CERT && -f $KEY ]] || fail 'the wildcard certificate was not issued'
+}
+
+write_unit() {
+  cat >"$SERVICE_FILE" <<UNIT
 $MARKER
 [Unit]
 Description=porthop tunnel server
@@ -194,10 +309,10 @@ Wants=network-online.target
 [Service]
 User=porthop
 Group=porthop
-WorkingDirectory=$APP_ROOT/current
+WorkingDirectory=$DATA_DIR
 EnvironmentFile=-$APP_ROOT/.revision.env
 EnvironmentFile=-$ETC_DIR/admin.env
-ExecStart=$NODE_BIN $APP_ROOT/current/bin/porthop.js server --domain $DOMAIN --host 127.0.0.1 --port 8080 --tokens $DATA_DIR/tokens.json --ask-port 0
+ExecStart=$NODE $APP_ROOT/current/node_modules/porthop/bin/porthop.js server --domain $DOMAIN --host 127.0.0.1 --port $PORT --tokens $DATA_DIR/tokens.json --ask-port 0
 ExecReload=/bin/kill -HUP \$MAINPID
 Restart=always
 RestartSec=3
@@ -212,10 +327,34 @@ UMask=0027
 [Install]
 WantedBy=multi-user.target
 UNIT
-chmod 644 "$SERVICE_FILE"
+  chmod 644 "$SERVICE_FILE"
+}
 
-map_name="porthop_upgrade_$(printf '%s' "$DOMAIN" | sha256sum | cut -c1-8)"
-cat > "$AVAILABLE" <<NGINX
+# `porthop keys ...` on the server, already pointed at this installation.
+write_wrapper() {
+  if [[ -e $WRAPPER ]] && ! grep -qF "$MARKER" "$WRAPPER" 2>/dev/null; then
+    printf '%s: %s exists and is not ours; skipped the porthop command wrapper\n' "$PROG" "$WRAPPER" >&2
+    return 0
+  fi
+  cat >"$WRAPPER" <<WRAP
+#!/bin/sh
+$MARKER
+export PORTHOP_TOKENS=$DATA_DIR/tokens.json
+export PORTHOP_DOMAIN=$DOMAIN
+exec $NODE $APP_ROOT/current/node_modules/porthop/bin/porthop.js "\$@"
+WRAP
+  chmod 755 "$WRAPPER"
+}
+
+write_revision() {
+  printf 'PORTHOP_REVISION=%s\n' "$1" >"$APP_ROOT/.revision.env.next"
+  mv -f "$APP_ROOT/.revision.env.next" "$APP_ROOT/.revision.env"
+}
+
+write_edge() {
+  local map_name
+  map_name="porthop_upgrade_$(printf '%s' "$DOMAIN" | sha256sum | cut -c1-8)"
+  cat >"$AVAILABLE" <<NGINX
 $MARKER
 map \$http_upgrade \$$map_name {
     default upgrade;
@@ -224,23 +363,25 @@ map \$http_upgrade \$$map_name {
 
 server {
     listen 80;
+    listen [::]:80;
     server_name $DOMAIN *.$DOMAIN;
     location / { return 301 https://\$host\$request_uri; }
 }
 
 server {
-    listen 443 ssl http2;
+    listen 443 ssl;
+    listen [::]:443 ssl;
+    http2 on;
     server_name $DOMAIN *.$DOMAIN;
     ssl_certificate $CERT;
     ssl_certificate_key $KEY;
 
     location / {
-        proxy_pass http://127.0.0.1:8080;
+        proxy_pass http://127.0.0.1:$PORT;
         proxy_http_version 1.1;
         proxy_set_header Host \$host;
         proxy_set_header Upgrade \$http_upgrade;
         proxy_set_header Connection \$$map_name;
-        proxy_set_header Authorization \$http_authorization;
         proxy_set_header X-Forwarded-Proto https;
         proxy_set_header X-Forwarded-Host \$host;
         proxy_set_header X-Real-IP \$remote_addr;
@@ -253,36 +394,204 @@ server {
     }
 }
 NGINX
-chmod 644 "$AVAILABLE"
-ln -s "$AVAILABLE" "$ENABLED"
-nginx -t
-install -d -m 755 /etc/letsencrypt/renewal-hooks/deploy
-cat > "$RENEW_HOOK" <<HOOK
+  chmod 644 "$AVAILABLE"
+  ln -sfn "$AVAILABLE" "$ENABLED"
+  install -d -m 755 /etc/letsencrypt/renewal-hooks/deploy
+  cat >"$RENEW_HOOK" <<HOOK
 #!/usr/bin/env bash
-set -Eeuo pipefail
 $MARKER
+set -Eeuo pipefail
 if [[ "\${RENEWED_LINEAGE:-}" == "/etc/letsencrypt/live/$DOMAIN" ]]; then
   nginx -t
   systemctl reload nginx
 fi
 HOOK
-chmod 755 "$RENEW_HOOK"
-systemctl daemon-reload
-systemctl enable --now porthop
+  chmod 755 "$RENEW_HOOK"
+}
 
-healthy=false
-for _ in $(seq 1 30); do
-  if curl --fail --silent --max-time 2 -H "Host: $DOMAIN" http://127.0.0.1:8080/_health | grep -Fq "$revision"; then
-    healthy=true
-    break
+# "http2 on" needs Nginx 1.25.1+; Ubuntu 22.04/24.04 ship 1.18/1.24.
+fix_http2_for_old_nginx() {
+  local v
+  v=$(nginx -v 2>&1 | grep -oE '[0-9]+\.[0-9]+\.[0-9]+' | head -1)
+  if printf '%s\n%s\n' "$v" 1.25.1 | sort -V -C; then
+    sed -i -e '/^    http2 on;$/d' -e 's/listen 443 ssl;/listen 443 ssl http2;/' -e 's/listen \[::\]:443 ssl;/listen [::]:443 ssl http2;/' "$AVAILABLE"
   fi
-  sleep 1
-done
-[[ "$healthy" == true ]] || fail 'porthop failed its local health check'
-systemctl enable --now nginx >/dev/null
-systemctl reload nginx
-curl --fail --silent --show-error --max-time 10 "https://$DOMAIN/_health" | grep -Fq "$revision"
-printf 'porthop installed for %s\n' "$DOMAIN"
-printf 'panel: https://%s/_admin\n' "$DOMAIN"
-printf 'admin password file: %s/admin.env (root:porthop, mode 0640)\n' "$ETC_DIR"
-trap - EXIT
+}
+
+open_firewall() {
+  if command -v ufw >/dev/null && ufw status 2>/dev/null | grep -q '^Status: active'; then
+    say 'allowing 80/tcp and 443/tcp in ufw'
+    ufw allow 80/tcp >/dev/null
+    ufw allow 443/tcp >/dev/null
+  fi
+}
+
+start_and_check() {
+  systemctl daemon-reload
+  systemctl enable porthop >/dev/null 2>&1
+  systemctl restart porthop
+  local _
+  for _ in $(seq 1 30); do
+    if curl -fsS --max-time 2 -H "Host: $DOMAIN" "http://127.0.0.1:$PORT/_health" 2>/dev/null | grep -Fq "$REVISION"; then
+      return 0
+    fi
+    sleep 1
+  done
+  journalctl -u porthop -n 30 --no-pager >&2 || true
+  fail 'porthop did not pass its health check'
+}
+
+check_https() {
+  local _
+  for _ in $(seq 1 10); do
+    if curl -fsS --max-time 5 --resolve "$DOMAIN:443:127.0.0.1" "https://$DOMAIN/_health" 2>/dev/null | grep -Fq "$REVISION"; then
+      return 0
+    fi
+    sleep 1
+  done
+  fail "HTTPS through Nginx did not reach porthop (check /etc/nginx and $CERT)"
+}
+
+has_keys() {
+  "$NODE" -e '
+    const doc = JSON.parse(require("fs").readFileSync(process.argv[1], "utf8"));
+    const map = doc.schema_version === 1 ? doc.tokens : doc;
+    process.exit(Object.keys(map ?? {}).length > 0 ? 0 : 1);
+  ' "$DATA_DIR/tokens.json"
+}
+
+create_first_key() {
+  local json
+  json=$(cd / && runuser -u porthop -- env PORTHOP_TOKENS="$DATA_DIR/tokens.json" PORTHOP_DOMAIN="$DOMAIN" \
+    "$NODE" "$APP_ROOT/current/node_modules/porthop/bin/porthop.js" keys create --name owner --any-subdomain --json </dev/null)
+  FIRST_KEY=$("$NODE" -p 'JSON.parse(process.argv[1]).token' "$json")
+  FIRST_URL=$("$NODE" -p 'JSON.parse(process.argv[1]).url' "$json")
+}
+
+cleanup_old() {
+  local keep_release keep_node dir
+  keep_release=$(readlink -f "$APP_ROOT/current")
+  keep_node=$(readlink -f "$APP_ROOT/node")
+  # Keep the active release and runtime plus the one before them.
+  while IFS= read -r dir; do
+    [[ $dir == "$keep_release" || $dir == "$PREV_RELEASE" ]] || rm -rf -- "$dir"
+  done < <(find "$APP_ROOT/releases" -mindepth 1 -maxdepth 1 -type d)
+  while IFS= read -r dir; do
+    [[ $dir == "$keep_node" || $dir == "$PREV_NODE" ]] || rm -rf -- "$dir"
+  done < <(find "$APP_ROOT/runtime" -mindepth 1 -maxdepth 1 -type d)
+}
+
+on_exit() {
+  local status=$?
+  trap - EXIT
+  [[ -n $BUILD_DIR ]] && rm -rf -- "$BUILD_DIR"
+  if [[ $STARTED == 1 && $COMPLETED != 1 ]]; then
+    if [[ $ACTION == install ]]; then
+      printf '%s: undoing the partial installation\n' "$PROG" >&2
+      systemctl disable --now porthop >/dev/null 2>&1 || true
+      remove_if_managed "$SERVICE_FILE" "$WRAPPER" "$AVAILABLE" "$RENEW_HOOK"
+      if [[ -L $ENABLED ]]; then rm -f "$ENABLED"; fi
+      rm -rf -- "$APP_ROOT"
+      systemctl daemon-reload >/dev/null 2>&1 || true
+      if command -v nginx >/dev/null && nginx -t >/dev/null 2>&1; then systemctl reload nginx >/dev/null 2>&1 || true; fi
+    elif [[ $ACTION == upgrade ]]; then
+      printf '%s: restoring the previous release\n' "$PROG" >&2
+      [[ -n $PREV_NODE ]] && point "$PREV_NODE" "$APP_ROOT/node"
+      [[ -n $PREV_RELEASE ]] && point "$PREV_RELEASE" "$APP_ROOT/current"
+      [[ -n $PREV_REVISION_ENV ]] && printf '%s\n' "$PREV_REVISION_ENV" >"$APP_ROOT/.revision.env"
+      [[ -n $RELEASE && $RELEASE != "$PREV_RELEASE" ]] && rm -rf -- "$RELEASE"
+      systemctl restart porthop >/dev/null 2>&1 || true
+    fi
+  fi
+  exit "$status"
+}
+
+uninstall() {
+  say "removing porthop for $DOMAIN"
+  systemctl disable --now porthop >/dev/null 2>&1 || true
+  remove_if_managed "$SERVICE_FILE" "$WRAPPER" "$AVAILABLE" "$RENEW_HOOK"
+  if [[ -L $ENABLED ]]; then rm -f "$ENABLED"; fi
+  rm -rf -- "$APP_ROOT"
+  rm -f "$STATE_FILE"
+  systemctl daemon-reload
+  if command -v nginx >/dev/null && nginx -t >/dev/null 2>&1; then systemctl reload nginx >/dev/null 2>&1 || true; fi
+  say 'porthop removed'
+  printf 'kept: %s (keys), %s (admin password), /etc/letsencrypt/live/%s (certificate)\n' "$DATA_DIR" "$ETC_DIR" "$DOMAIN"
+}
+
+print_summary() {
+  printf '\nporthop %s is running for %s\n\n' "$PKG_VERSION" "$DOMAIN"
+  printf '  owner panel     https://%s/_admin\n' "$DOMAIN"
+  printf '  panel password  sudo cat %s/admin.env\n' "$ETC_DIR"
+  printf '  more keys       sudo porthop keys create --name laptop\n'
+  if [[ -n ${FIRST_KEY:-} ]]; then
+    printf '\nYour auth key (shown only once, keep it private):\n  %s\n' "$FIRST_KEY"
+    printf '\nOn your computer (Node.js 20+):\n'
+    printf '  npx porthop authtoken %s --server %s\n' "$FIRST_KEY" "$DOMAIN"
+    printf '  npx porthop http 3000\n'
+    printf '\nThat key also has a stable URL: %s\n' "$FIRST_URL"
+  fi
+  if ! getent ahosts "probe.$DOMAIN" >/dev/null 2>&1; then
+    printf '\nnote: *.%s does not resolve from this server yet; new DNS records can take a few minutes.\n' "$DOMAIN"
+  fi
+}
+
+main() {
+  parse_args "$@"
+  check_system
+  load_state
+  if [[ $ACTION == uninstall ]]; then
+    set_paths
+    uninstall
+    return 0
+  fi
+
+  if [[ $ACTION == install ]]; then
+    collect_inputs
+    preflight
+  else
+    set_paths
+    say "upgrading porthop for $DOMAIN"
+    PREV_RELEASE=$(readlink -f "$APP_ROOT/current" 2>/dev/null || true)
+    PREV_NODE=$(readlink -f "$APP_ROOT/node" 2>/dev/null || true)
+    PREV_REVISION_ENV=$(cat "$APP_ROOT/.revision.env" 2>/dev/null || true)
+  fi
+
+  trap on_exit EXIT
+  apt_install ca-certificates curl xz-utils openssl
+  command -v nginx >/dev/null || apt_install nginx
+  STARTED=1
+  install -d -m 755 "$APP_ROOT" "$APP_ROOT/runtime"
+  install_node
+  install_release
+  setup_accounts
+  if [[ ! -f $CERT || ! -f $KEY ]]; then issue_certificate; fi
+  point "$RELEASE" "$APP_ROOT/current"
+  write_revision "$REVISION"
+  write_unit
+  write_wrapper
+  if [[ $ACTION == install ]]; then
+    write_edge
+    fix_http2_for_old_nginx
+    nginx -t >/dev/null 2>&1 || { nginx -t; fail 'Nginx rejected the porthop site'; }
+    open_firewall
+  fi
+  start_and_check
+  systemctl enable --now nginx >/dev/null 2>&1
+  systemctl reload nginx
+  check_https
+  if ! has_keys; then create_first_key; fi
+  if [[ $ACTION == install ]]; then
+    printf 'DOMAIN=%s\nPORT=%s\n' "$DOMAIN" "$PORT" >"$STATE_FILE"
+    chmod 644 "$STATE_FILE"
+  fi
+  COMPLETED=1
+  cleanup_old
+  if [[ $ACTION == upgrade ]]; then
+    say "porthop upgraded to $PKG_VERSION"
+  else
+    print_summary
+  fi
+}
+
+main "$@"

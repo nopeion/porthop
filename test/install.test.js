@@ -7,14 +7,21 @@ import path from 'node:path';
 import { test } from 'node:test';
 import { runServer } from '../src/server.js';
 
-test('fresh installer writes the revision systemd will pass to the health check', () => {
+test('installer writes the revision systemd will pass to the health check', () => {
   const script = fs.readFileSync(new URL('../deploy/install.sh', import.meta.url), 'utf8');
-  assert.match(script, /printf 'PORTHOP_REVISION=%s\\n' "\$revision" > "\$APP_ROOT\/\.revision\.env\.next"/);
+  assert.match(script, /printf 'PORTHOP_REVISION=%s\\n' "\$1" >"\$APP_ROOT\/\.revision\.env\.next"/);
   assert.match(script, /mv -f "\$APP_ROOT\/\.revision\.env\.next" "\$APP_ROOT\/\.revision\.env"/);
   assert.match(script, /EnvironmentFile=-\$APP_ROOT\/\.revision\.env/);
-  assert.doesNotMatch(script, /printf '%s\\n' "\$revision" > "\$APP_ROOT\/\.revision\.env"/);
-  const healthCheck = script.slice(script.indexOf('healthy=false'));
-  assert.match(healthCheck, /grep -Fq "\$revision"/);
+  const healthCheck = script.slice(script.indexOf('start_and_check() {'));
+  assert.match(healthCheck, /grep -Fq "\$REVISION"/);
+});
+
+test('installer only runs once bash has read all of it (safe under curl | bash)', () => {
+  const script = fs.readFileSync(new URL('../deploy/install.sh', import.meta.url), 'utf8');
+  const lines = script.trimEnd().split('\n');
+  assert.equal(lines.at(-1), 'main "$@"');
+  const body = lines.slice(0, -1).join('\n');
+  assert.doesNotMatch(body, /^[a-z_]+ "\$@"$/m, 'no top-level command may run before main');
 });
 
 test('health endpoint reports PORTHOP_REVISION so the installer grep can match', async (t) => {

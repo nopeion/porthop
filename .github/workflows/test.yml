@@ -2,7 +2,6 @@ name: test
 
 on:
   push:
-    branches: [main]
   pull_request:
 
 permissions:
@@ -12,6 +11,7 @@ jobs:
   test:
     name: Node ${{ matrix.node }} on ${{ matrix.os }}
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 10
     strategy:
       fail-fast: false
       matrix:
@@ -27,8 +27,60 @@ jobs:
       - run: npm test
 
   shell:
-    name: Shell syntax
+    name: Shell scripts
     runs-on: ubuntu-latest
+    timeout-minutes: 5
     steps:
       - uses: actions/checkout@v7
-      - run: for f in deploy/*.sh; do bash -n "$f"; done
+      - run: for f in deploy/*.sh .github/e2e/*.sh; do bash -n "$f"; done
+      - run: shellcheck -S warning deploy/install.sh .github/e2e/fake-tls.sh
+
+  installer:
+    name: Installer on ${{ matrix.os }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, ubuntu-22.04]
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24
+      - name: Build the package
+        run: npm pack --pack-destination "$RUNNER_TEMP"
+      - name: Fake DNS and a trusted wildcard certificate
+        run: bash .github/e2e/fake-tls.sh porthop.test
+      - name: Install
+        run: |
+          sudo bash deploy/install.sh --domain porthop.test --email ci@example.com \
+            --package "$(ls "$RUNNER_TEMP"/porthop-*.tgz)" | tee "$RUNNER_TEMP/install.log"
+      - name: Tunnel with the printed key
+        run: |
+          key=$(grep -oE 'authtoken [0-9a-f]{64}' "$RUNNER_TEMP/install.log" | head -1 | cut -d' ' -f2)
+          url=$(sed -n 's/^That key also has a stable URL: //p' "$RUNNER_TEMP/install.log")
+          node .github/e2e/tunnel.mjs "$key" porthop.test "$url"
+      - name: A key made with sudo porthop keys works without a restart
+        run: |
+          key=$(sudo porthop keys create --name ci-laptop --json | jq -r .token)
+          test "$(stat -c %U:%G /var/lib/porthop/tokens.json)" = porthop:porthop
+          sleep 3
+          node .github/e2e/tunnel.mjs "$key" porthop.test
+      - name: Upgrade in place
+        run: |
+          sudo bash deploy/install.sh --package "$(ls "$RUNNER_TEMP"/porthop-*.tgz)" | tee "$RUNNER_TEMP/upgrade.log"
+          grep -q 'porthop upgraded to' "$RUNNER_TEMP/upgrade.log"
+          key=$(grep -oE 'authtoken [0-9a-f]{64}' "$RUNNER_TEMP/install.log" | head -1 | cut -d' ' -f2)
+          node .github/e2e/tunnel.mjs "$key" porthop.test
+      - name: Uninstall keeps keys
+        run: |
+          sudo bash deploy/install.sh --uninstall
+          if systemctl is-active --quiet porthop; then echo "porthop is still running"; exit 1; fi
+          test ! -e /usr/local/bin/porthop
+          sudo test -s /var/lib/porthop/tokens.json
+      - name: Logs on failure
+        if: failure()
+        run: |
+          sudo journalctl -u porthop -n 80 --no-pager || true
+          sudo nginx -T 2>/dev/null | tail -60 || true

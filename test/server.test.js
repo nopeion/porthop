@@ -241,7 +241,7 @@ test('client replenishes the data socket pool under repeated asset requests', as
     const queryToken = new WebSocket(
       `ws://127.0.0.1:${port}/_data?tunnel=pooltest&token=pool-refill-test-token`,
     );
-    const queryStatus = await new Promise((resolve, reject) => {
+    const queryStatus = await within('query-token rejection', new Promise((resolve, reject) => {
       queryToken.once('unexpected-response', (request, response) => {
         response.resume();
         resolve(response.statusCode);
@@ -251,7 +251,7 @@ test('client replenishes the data socket pool under repeated asset requests', as
         resolve(101);
       });
       queryToken.once('error', reject);
-    });
+    }));
     assert.equal(queryStatus, 403);
 
     for (let i = 0; i < 24; i += 1) {
@@ -282,23 +282,33 @@ test('client replenishes the data socket pool under repeated asset requests', as
     const ws = new WebSocket(`ws://127.0.0.1:${port}/echo`, {
       headers: { Host: 'pooltest.porthop.test' },
     });
-    await once(ws, 'open');
+    await within('tunnel websocket open', once(ws, 'open'));
     const echoedMessage = once(ws, 'message');
     ws.send('tunnel-websocket-ok');
-    const [message] = await echoedMessage;
+    const [message] = await within('tunnel websocket echo', echoedMessage);
     assert.equal(message.toString(), 'tunnel-websocket-ok');
     ws.close();
-    await once(ws, 'close');
+    await within('tunnel websocket close', once(ws, 'close'));
 
     await waitFor(() => server.registry.get('pooltest')?.idle.length === 8);
   } finally {
-    if (child.exitCode === null) {
+    if (child.exitCode === null && child.signalCode === null) {
+      const exited = once(child, 'exit');
       child.kill('SIGTERM');
-      await once(child, 'exit');
+      await within('client exit', exited);
     }
-    await new Promise((resolve) => local.close(resolve));
+    await within('local server close', new Promise((resolve) => local.close(resolve)));
   }
 });
+
+// Turns a silent hang into a failure that names the step.
+function within(label, promise, ms = 15_000) {
+  let timer;
+  const timeout = new Promise((_, reject) => {
+    timer = setTimeout(() => reject(new Error(`timed out after ${ms}ms: ${label}`)), ms);
+  });
+  return Promise.race([promise, timeout]).finally(() => clearTimeout(timer));
+}
 
 async function waitFor(predicate, timeoutMs = 10_000) {
   const deadline = Date.now() + timeoutMs;

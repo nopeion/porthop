@@ -148,7 +148,11 @@ export function runServer(opts) {
   }
 
   const store = new TokenStore(tokensPath, cliTokens);
-  const reloadTokens = () => store.reload();
+  const reloadTokens = () => {
+    store.reload();
+    closeRevokedTunnels();
+  };
+  store.watch(closeRevokedTunnels, opts.tokensWatchIntervalMs ?? 2000);
   try {
     process.on('SIGHUP', reloadTokens);
   } catch {
@@ -212,6 +216,14 @@ export function runServer(opts) {
     registry.delete(tunnel.subdomain);
     logInfo(`${colorize(ansi.cyan, tunnel.subdomain)}: tunnel closed (${tunnel.name})`);
     tunnel.destroy();
+  }
+
+  // A token removed from the file (revoked outside the panel) must not keep
+  // serving the tunnels it already opened.
+  function closeRevokedTunnels() {
+    for (const tunnel of [...registry.values()]) {
+      if (!store.find(tunnel.token)) destroyTunnel(tunnel);
+    }
   }
 
   // TUNL_* are the pre-rename variable names. Servers installed before the
@@ -733,6 +745,7 @@ export function runServer(opts) {
     logInfo(colorize(ansi.gray, `shutting down at ${hhmmss()} …`));
     clearInterval(pingTimer);
     process.removeListener('SIGHUP', reloadTokens);
+    store.unwatch();
     for (const tunnel of registry.values()) tunnel.destroy(); // deregisters + kills pools
     try {
       netServer.close();

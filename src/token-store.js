@@ -6,12 +6,19 @@ import { RESERVED_SUBDOMAINS, SUBDOMAIN_RE, isValidSubdomain, tokensMatch } from
 import { ansi, colorize, logError, logInfo, logWarn } from './util.js';
 
 export class TokenStore {
-  constructor(filePath, cliTokens = []) {
+  constructor(filePath, cliTokens = [], { quiet = false } = {}) {
     this.filePath = filePath;
+    this.quiet = quiet;
     this.cli = new Map();
     for (const token of cliTokens) this.cli.set(token, { name: 'cli' });
     this.fileMap = null;
+    this.loadedMtimeMs = 0;
+    this.watcher = null;
     this.reload();
+  }
+
+  info(message) {
+    if (!this.quiet) logInfo(colorize(ansi.gray, message));
   }
 
   normalize(raw) {
@@ -49,21 +56,40 @@ export class TokenStore {
     return out;
   }
 
-  reload() {
+  reload({ quiet = this.quiet } = {}) {
     if (!this.filePath) return;
     try {
+      const mtimeMs = fs.statSync(this.filePath).mtimeMs;
       const normalized = this.normalize(JSON.parse(fs.readFileSync(this.filePath, 'utf8')));
       if (!normalized) throw new TypeError('invalid token document or duplicate stable subdomain');
       this.fileMap = normalized;
-      logInfo(colorize(ansi.gray, `tokens: ${normalized.size} token(s) from ${this.filePath}`));
+      this.loadedMtimeMs = mtimeMs;
+      if (!quiet) logInfo(colorize(ansi.gray, `tokens: ${normalized.size} token(s) from ${this.filePath}`));
     } catch (error) {
       if (error.code === 'ENOENT') {
-        logWarn(`tokens file ${this.filePath} not found; only --token flag tokens work`);
+        if (!quiet) logWarn(`tokens file ${this.filePath} not found; only --token flag tokens work`);
         this.fileMap = null;
         return;
       }
       logError(`tokens file ${this.filePath} unreadable (${error.message}); keeping previous tokens`);
     }
+  }
+
+  // Picks up edits made outside this process (the `porthop keys` command, a
+  // text editor) without a restart or SIGHUP. onChange runs after a reload.
+  watch(onChange = () => {}, intervalMs = 2000) {
+    if (!this.filePath || this.watcher) return;
+    this.watcher = fs.watchFile(this.filePath, { interval: intervalMs, persistent: false }, (current) => {
+      if (current.mtimeMs === this.loadedMtimeMs) return;
+      this.reload();
+      onChange();
+    });
+  }
+
+  unwatch() {
+    if (!this.watcher) return;
+    fs.unwatchFile(this.filePath);
+    this.watcher = null;
   }
 
   isReservedForOtherToken(token, subdomain) {
@@ -98,8 +124,12 @@ export class TokenStore {
     }));
   }
 
-  create({ name, subdomain }) {
+  // anySubdomain keeps `subdomain` as the token's stable default but lets the
+  // client request any other free subdomain too; otherwise the token is
+  // limited to its stable subdomain.
+  create({ name, subdomain, anySubdomain = false }) {
     if (!this.filePath) throw new Error('token file is not configured');
+    this.reload({ quiet: true });
     if (typeof name !== 'string' || !name.trim() || name.trim().length > 80) throw new TypeError('name must be 1-80 characters');
     if (!isValidSubdomain(subdomain)) throw new TypeError('invalid stable subdomain');
     if (this.isReservedForOtherToken('', subdomain)) throw new Error('stable subdomain is already reserved');
@@ -109,7 +139,7 @@ export class TokenStore {
       id: crypto.randomUUID(),
       name: name.trim(),
       subdomain,
-      allowed_subdomains: [subdomain],
+      allowed_subdomains: anySubdomain ? undefined : [subdomain],
       createdAt: new Date().toISOString(),
     };
     const next = new Map(this.fileMap ?? []);
@@ -119,6 +149,7 @@ export class TokenStore {
   }
 
   rotate(id) {
+    this.reload({ quiet: true });
     const current = this.findFileEntry(id);
     if (!current) return null;
     const [oldToken, entry] = current;
@@ -131,6 +162,7 @@ export class TokenStore {
   }
 
   revoke(id) {
+    this.reload({ quiet: true });
     const current = this.findFileEntry(id);
     if (!current) return null;
     const [token] = current;
@@ -154,15 +186,18 @@ export class TokenStore {
     const directory = path.dirname(this.filePath);
     const tempPath = `${this.filePath}.tmp-${process.pid}-${crypto.randomBytes(8).toString('hex')}`;
     const document = JSON.stringify({ schema_version: 1, tokens: Object.fromEntries(normalized) }, null, 2) + '\n';
+    const owner = ownerToKeep(this.filePath, directory);
     let fd;
     try {
       fd = fs.openSync(tempPath, 'wx', 0o600);
       fs.writeFileSync(fd, document);
       fs.fsyncSync(fd);
+      if (owner) fs.fchownSync(fd, owner.uid, owner.gid);
       fs.closeSync(fd);
       fd = undefined;
       fs.renameSync(tempPath, this.filePath);
       this.fileMap = normalized;
+      this.loadedMtimeMs = fs.statSync(this.filePath).mtimeMs;
     } catch (error) {
       if (fd !== undefined) fs.closeSync(fd);
       try { fs.unlinkSync(tempPath); } catch {}
@@ -176,6 +211,21 @@ export class TokenStore {
         logWarn(`token directory sync failed (${error.message})`);
       }
     }
-    logInfo(colorize(ansi.gray, `tokens: ${normalized.size} token(s) updated`));
+    this.info(`tokens: ${normalized.size} token(s) updated`);
   }
+}
+
+// When root edits the file (for example `sudo porthop keys create`), keep the
+// owner the server runs as, so it can still read the 0600 file afterwards.
+function ownerToKeep(filePath, directory) {
+  if (typeof process.getuid !== 'function' || process.getuid() !== 0) return null;
+  for (const candidate of [filePath, directory]) {
+    try {
+      const { uid, gid } = fs.statSync(candidate);
+      return { uid, gid };
+    } catch {
+      /* try the next candidate */
+    }
+  }
+  return null;
 }
