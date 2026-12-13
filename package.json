@@ -1,7 +1,7 @@
 {
   "name": "porthop",
-  "version": "1.0.0",
-  "description": "A minimal, self-hosted ngrok-style tunnel: one VPS, one dependency (ws).",
+  "version": "1.1.0",
+  "description": "A minimal, self-hosted ngrok: expose localhost over HTTPS from your own VPS. One dependency (ws).",
   "type": "module",
   "bin": {
     "porthop": "bin/porthop.js"
@@ -21,6 +21,10 @@
   "keywords": [
     "tunnel",
     "ngrok",
+    "localtunnel",
+    "expose",
+    "localhost",
+    "https",
     "reverse-proxy",
     "websocket",
     "self-hosted"

@@ -1,7 +1,8 @@
 import crypto from 'node:crypto';
+import net from 'node:net';
 import process from 'node:process';
 
-export const VERSION = '1.0.0';
+export const VERSION = '1.1.0';
 export const RESERVED_SUBDOMAINS = new Set(['www', 'api', 'porthop', 'admin']);
 export const SUBDOMAIN_RE = /^[a-z0-9-]{3,32}$/;
 
@@ -76,6 +77,43 @@ export function parsePort(value, label = 'port') {
   return n;
 }
 
+// What `porthop http <target>` forwards to: a bare port (on localhost, IPv4
+// or IPv6), host:port, or an http:// or https:// URL without a path.
+export function parseTarget(input) {
+  const text = String(input ?? '').trim();
+  if (/^\d+$/.test(text)) return { host: 'localhost', port: parsePort(text, 'local port'), tls: false };
+  let url;
+  try {
+    url = new URL(/^[a-z][a-z0-9+.-]*:\/\//i.test(text) ? text : `http://${text}`);
+  } catch {
+    throw new TypeError(`"${text}" is not a port, host:port or http(s) URL`);
+  }
+  if (url.protocol !== 'http:' && url.protocol !== 'https:') {
+    throw new TypeError(`"${text}": only http:// and https:// targets are supported`);
+  }
+  if (url.username || url.password || url.pathname !== '/' || url.search || url.hash || !url.hostname) {
+    throw new TypeError(`"${text}" must be just a host and a port, without a path`);
+  }
+  const tls = url.protocol === 'https:';
+  const host = url.hostname.replace(/^\[(.*)\]$/, '$1');
+  const port = url.port ? Number(url.port) : tls ? 443 : 80;
+  return { host, port, tls };
+}
+
+function bracketed(host) {
+  return net.isIPv6(host) ? `[${host}]` : host;
+}
+
+export function targetLabel(target) {
+  return `${target.tls ? 'https://' : ''}${bracketed(target.host)}:${target.port}`;
+}
+
+// The Host value for --host-header rewrite.
+export function targetHostHeader(target) {
+  const defaultPort = target.tls ? 443 : 80;
+  return target.port === defaultPort ? bracketed(target.host) : `${bracketed(target.host)}:${target.port}`;
+}
+
 // 0 is allowed where a port can legitimately be disabled (--ask-port 0).
 export function parsePortOrZero(value, label = 'port') {
   const text = String(value);
@@ -118,6 +156,242 @@ export function parseResponseStatus(buf) {
   return m ? Number(m[1]) : null;
 }
 
+// ---------------------------------------------------------------------------
+// Strict request-head inspection for the public side. The server hands each
+// public connection to one tunnel socket for exactly one request, so it must
+// agree with the local service on where that request ends: anything
+// ambiguous (two Host headers, Content-Length next to Transfer-Encoding,
+// stray line endings) is refused with 400 instead of guessed.
+// ---------------------------------------------------------------------------
+const TOKEN_RE = /^[!#$%&'*+.^_`|~0-9A-Za-z-]+$/;
+const REQUEST_LINE_RE = /^([!#$%&'*+.^_`|~0-9A-Za-z-]+) (\S+) HTTP\/1\.([01])$/;
+
+export function inspectRequestHead(buf) {
+  const sep = buf.indexOf('\r\n\r\n');
+  if (sep === -1) return null;
+  const headLength = sep + 4;
+  const fail = (reason) => ({ ok: false, reason, headLength });
+  const text = buf.latin1Slice(0, sep);
+  if (/\0|\r(?!\n)|(?<!\r)\n/.test(text)) return fail('stray CR, LF or NUL in the request head');
+  const lines = text.split('\r\n');
+  const requestLine = lines[0];
+  const m = REQUEST_LINE_RE.exec(requestLine);
+  if (!m) return fail('malformed request line');
+
+  const fields = [];
+  for (let i = 1; i < lines.length; i += 1) {
+    const raw = lines[i];
+    if (raw[0] === ' ' || raw[0] === '\t') return fail('obsolete header line folding');
+    const colon = raw.indexOf(':');
+    if (colon <= 0 || !TOKEN_RE.test(raw.slice(0, colon))) return fail('malformed header line');
+    fields.push({ raw, name: raw.slice(0, colon).toLowerCase(), value: raw.slice(colon + 1).trim() });
+  }
+  const values = (name) => fields.filter((field) => field.name === name).map((field) => field.value);
+
+  const hosts = values('host');
+  if (hosts.length !== 1 || hosts[0] === '') {
+    return fail(hosts.length > 1 ? 'more than one Host header' : 'missing Host header');
+  }
+  const method = m[1];
+  const upgrade = method === 'CONNECT'
+    || (values('upgrade').length > 0 && tokenList(values('connection')).includes('upgrade'));
+
+  const transferCodings = tokenList(values('transfer-encoding'));
+  const lengths = values('content-length');
+  let bodyMode = 'none';
+  let contentLength = 0;
+  if (transferCodings.length > 0) {
+    if (lengths.length > 0) return fail('both Transfer-Encoding and Content-Length');
+    if (transferCodings.at(-1) !== 'chunked') return fail('unsupported Transfer-Encoding');
+    bodyMode = 'chunked';
+  } else if (lengths.length > 0) {
+    if (!lengths.every((value) => /^\d{1,15}$/.test(value)) || new Set(lengths.map(Number)).size !== 1) {
+      return fail('invalid Content-Length');
+    }
+    contentLength = Number(lengths[0]);
+    if (contentLength > 0) bodyMode = 'length';
+  }
+
+  return {
+    ok: true,
+    method,
+    target: m[2],
+    version: `1.${m[3]}`,
+    host: hosts[0],
+    requestLine,
+    fields,
+    upgrade,
+    bodyMode,
+    contentLength,
+    headLength,
+  };
+}
+
+export function headerValue(info, name) {
+  return info.fields.find((field) => field.name === name)?.value;
+}
+
+function tokenList(list) {
+  return list.flatMap((value) => value.split(',')).map((token) => token.trim().toLowerCase()).filter(Boolean);
+}
+
+// The head forwarded into the tunnel: byte-for-byte the visitor's head, except
+// that an ordinary request asks the local service to close the connection
+// after its response. One request per tunnel socket is what keeps a proxy that
+// reuses upstream connections (Caddy, nginx with keepalive) from sending the
+// next visitor's request, for some other subdomain, into this tunnel.
+const CONNECTION_FIELDS = new Set(['connection', 'keep-alive', 'proxy-connection']);
+
+export function buildForwardHead(info, { stripAuthorization = false } = {}) {
+  const lines = [info.requestLine];
+  for (const field of info.fields) {
+    if (!info.upgrade && CONNECTION_FIELDS.has(field.name)) continue;
+    if (stripAuthorization && field.name === 'authorization') continue;
+    lines.push(field.raw);
+  }
+  if (!info.upgrade) lines.push('Connection: close');
+  return Buffer.from(`${lines.join('\r\n')}\r\n\r\n`, 'latin1');
+}
+
+// Counts the body of one request (Content-Length or chunked) so the server
+// knows where it ends. consume() returns how many bytes of a chunk belong to
+// the body; onData, when given, receives the decoded chunk data, which is how
+// the client's inspector un-chunks a captured body.
+const HEX = new Map([...'0123456789abcdefABCDEF'].map((ch) => [ch.charCodeAt(0), Number.parseInt(ch, 16)]));
+const CR = 0x0d;
+const LF = 0x0a;
+
+export class BodyFramer {
+  constructor(mode, length = 0) {
+    this.mode = mode;
+    this.remaining = mode === 'length' ? length : 0;
+    this.done = mode === 'none' || (mode === 'length' && length === 0);
+    this.error = null;
+    this.state = 'size';
+    this.size = 0;
+    this.digits = 0;
+  }
+
+  consume(chunk, onData) {
+    if (this.done) return 0;
+    if (this.mode === 'length') {
+      const n = Math.min(this.remaining, chunk.length);
+      if (onData && n > 0) onData(chunk.subarray(0, n));
+      this.remaining -= n;
+      if (this.remaining === 0) this.done = true;
+      return n;
+    }
+    let i = 0;
+    while (i < chunk.length && !this.done) {
+      const byte = chunk[i];
+      switch (this.state) {
+        case 'size':
+          if (HEX.has(byte) && this.digits < 13) {
+            this.size = this.size * 16 + HEX.get(byte);
+            this.digits += 1;
+          } else if (this.digits > 0 && (byte === 0x3b || byte === 0x20 || byte === 0x09)) {
+            this.state = 'ext';
+          } else if (this.digits > 0 && byte === CR) {
+            this.state = 'size-lf';
+          } else {
+            return this.fail(i);
+          }
+          i += 1;
+          break;
+        case 'ext':
+          if (byte === LF) return this.fail(i);
+          if (byte === CR) this.state = 'size-lf';
+          i += 1;
+          break;
+        case 'size-lf':
+          if (byte !== LF) return this.fail(i);
+          i += 1;
+          if (this.size === 0) {
+            this.state = 'trailer-start';
+          } else {
+            this.state = 'data';
+            this.remaining = this.size;
+          }
+          break;
+        case 'data': {
+          const n = Math.min(this.remaining, chunk.length - i);
+          if (onData) onData(chunk.subarray(i, i + n));
+          this.remaining -= n;
+          i += n;
+          if (this.remaining === 0) this.state = 'data-cr';
+          break;
+        }
+        case 'data-cr':
+          if (byte !== CR) return this.fail(i);
+          this.state = 'data-lf';
+          i += 1;
+          break;
+        case 'data-lf':
+          if (byte !== LF) return this.fail(i);
+          this.state = 'size';
+          this.size = 0;
+          this.digits = 0;
+          i += 1;
+          break;
+        case 'trailer-start':
+          if (byte === LF) return this.fail(i);
+          this.state = byte === CR ? 'end-lf' : 'trailer';
+          i += 1;
+          break;
+        case 'trailer':
+          if (byte === LF) return this.fail(i);
+          if (byte === CR) this.state = 'trailer-lf';
+          i += 1;
+          break;
+        case 'trailer-lf':
+          if (byte !== LF) return this.fail(i);
+          this.state = 'trailer-start';
+          i += 1;
+          break;
+        case 'end-lf':
+          if (byte !== LF) return this.fail(i);
+          this.done = true;
+          i += 1;
+          break;
+        default:
+          return this.fail(i);
+      }
+    }
+    return i;
+  }
+
+  fail(consumed) {
+    this.error = 'malformed chunked body';
+    this.done = true;
+    return consumed;
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Basic auth for a tunnel (`porthop http 3000 --basic-auth user:pass`). The
+// server keeps only a hash of the credentials.
+// ---------------------------------------------------------------------------
+export function validateBasicAuth(value) {
+  if (typeof value !== 'string' || value.length < 3 || value.length > 256) {
+    return 'must look like user:password (3-256 characters)';
+  }
+  const colon = value.indexOf(':');
+  if (colon <= 0 || colon === value.length - 1) return 'must look like user:password';
+  if (/[\x00-\x1f\x7f]/.test(value)) return 'must not contain control characters';
+  return null;
+}
+
+export function hashSecret(value) {
+  return crypto.createHash('sha256').update(String(value)).digest();
+}
+
+export function basicAuthMatches(header, expectedHash) {
+  if (typeof header !== 'string' || !expectedHash) return false;
+  const m = /^basic[ \t]+([A-Za-z0-9+/]+={0,2})[ \t]*$/i.exec(header);
+  if (!m) return false;
+  return crypto.timingSafeEqual(hashSecret(Buffer.from(m[1], 'base64').toString('utf8')), expectedHash);
+}
+
 export function stripHostPort(host) {
   if (!host) return '';
   const s = String(host).trim().toLowerCase();
@@ -153,7 +427,7 @@ export function rewriteHostHeader(chunk, hostValue) {
 // ---------------------------------------------------------------------------
 // Responses written straight onto raw sockets (public side has no http.Server).
 // ---------------------------------------------------------------------------
-export function htmlResponse(status, reason, title, bodyHtml) {
+export function htmlResponse(status, reason, title, bodyHtml, extraHeaders = []) {
   const page = [
     '<!doctype html>',
     '<html>',
@@ -180,6 +454,7 @@ export function htmlResponse(status, reason, title, bodyHtml) {
     `HTTP/1.1 ${status} ${reason}`,
     'Content-Type: text/html; charset=utf-8',
     `Content-Length: ${Buffer.byteLength(page)}`,
+    ...extraHeaders,
     'Connection: close',
     '\r\n',
   ].join('\r\n');
@@ -188,6 +463,13 @@ export function htmlResponse(status, reason, title, bodyHtml) {
 
 const ERROR_PAGES = {
   badRequest: () => htmlResponse(400, 'Bad Request', 'Bad request', 'porthop could not parse this request.'),
+  authRequired: () => htmlResponse(
+    401,
+    'Unauthorized',
+    'Authentication required',
+    'This tunnel is protected with a user name and password.',
+    ['WWW-Authenticate: Basic realm="porthop", charset="UTF-8"'],
+  ),
   tooLarge: () => htmlResponse(431, 'Request Header Fields Too Large', 'Request too large', 'The request head exceeded the 32&nbsp;KiB limit.'),
   timeout: () => htmlResponse(408, 'Request Timeout', 'Request timeout', 'No complete request arrived in time.'),
   tooMany: () => htmlResponse(429, 'Too Many Requests', 'Rate limited', 'This tunnel is over its rate limit (100 new connections/second). Retry shortly.'),

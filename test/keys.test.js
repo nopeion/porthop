@@ -190,28 +190,54 @@ test('a running server picks up added keys and drops tunnels of revoked ones', a
   await closed;
 });
 
-test('the client prints its URL even when the first attempt was rejected', async (t) => {
-  const directory = tempDir(t, 'porthop-late-');
+test('a key added to the file works on its first attempt, without waiting for the watcher', async (t) => {
+  const tokens = path.join(tempDir(t, 'porthop-instant-'), 'tokens.json');
+  fs.writeFileSync(tokens, '{"schema_version":1,"tokens":{}}\n');
+  const port = await freePort();
+  const server = runServer({
+    port,
+    host: '127.0.0.1',
+    domain: 'keys.test',
+    scheme: 'http',
+    'ask-port': 0,
+    tokens,
+    tokensWatchIntervalMs: 60_000, // the watcher alone would take a minute
+  });
+  t.after(() => server.stop());
+  await waitFor(() => new Promise((resolve) => {
+    const socket = net.connect(port, '127.0.0.1', () => { socket.end(); resolve(true); });
+    socket.once('error', () => resolve(false));
+  }), 'server to listen');
+
+  const created = await runCli(['keys', 'create', '--tokens', tokens, '--name', 'instant', '--json']);
+  assert.equal(created.code, 0, created.stderr);
+  const key = JSON.parse(created.stdout);
+  const first = await register(port, key.token);
+  assert.equal(first.reply.type, 'registered');
+  assert.equal(first.reply.subdomain, key.subdomain);
+  first.ws.close();
+});
+
+test('the client stops with a clear message when the server rejects its key', async (t) => {
+  const directory = tempDir(t, 'porthop-rejected-');
   const tokens = path.join(directory, 'tokens.json');
   fs.writeFileSync(tokens, '{"schema_version":1,"tokens":{}}\n');
   const port = await freePort();
   const server = runServer({
     port,
     host: '127.0.0.1',
-    domain: 'late.test',
+    domain: 'rejected.test',
     scheme: 'http',
     'ask-port': 0,
     tokens,
-    tokensWatchIntervalMs: 50,
   });
   t.after(() => server.stop());
 
   const home = path.join(directory, 'home');
   fs.mkdirSync(path.join(home, '.config', 'porthop'), { recursive: true });
-  const token = 'late-key-0123456789abcdef';
   fs.writeFileSync(path.join(home, '.config', 'porthop', 'config.json'), JSON.stringify({
     server: `127.0.0.1:${port}`,
-    authtoken: token,
+    authtoken: 'not-a-key-the-server-knows',
   }));
   // Piped output, as under a service manager or in a log file.
   const child = spawn(process.execPath, [cliPath, 'http', '9', '--no-inspect', '--insecure'], {
@@ -222,11 +248,8 @@ test('the client prints its URL even when the first attempt was rejected', async
   let output = '';
   child.stdout.on('data', (chunk) => { output += chunk; });
   child.stderr.on('data', (chunk) => { output += chunk; });
-
-  await waitFor(() => /401/.test(output), 'the first attempt to be rejected');
-  fs.writeFileSync(tokens, JSON.stringify({
-    schema_version: 1,
-    tokens: { [token]: { name: 'late', subdomain: 'latecomer' } },
-  }));
-  await waitFor(() => output.includes('tunnel ready: http://latecomer.late.test'), 'the URL after a retry', 10_000);
+  const [code] = await once(child, 'exit');
+  assert.equal(code, 1, output);
+  assert.match(output, /rejected this auth key \(HTTP 401\)/);
+  assert.doesNotMatch(output, /reconnecting/);
 });

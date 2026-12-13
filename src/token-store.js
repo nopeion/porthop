@@ -12,9 +12,18 @@ export class TokenStore {
     this.cli = new Map();
     for (const token of cliTokens) this.cli.set(token, { name: 'cli' });
     this.fileMap = null;
-    this.loadedMtimeMs = 0;
+    // Signature (mtime, size, inode) of the file version last read, good or
+    // bad, so a broken file is reported once rather than on every lookup.
+    this.seenSignature = '';
     this.watcher = null;
+    this.listeners = new Set();
     this.reload();
+  }
+
+  // fn runs after every reload of the file, whatever triggered it.
+  onChange(fn) {
+    this.listeners.add(fn);
+    return () => this.listeners.delete(fn);
   }
 
   info(message) {
@@ -58,31 +67,49 @@ export class TokenStore {
 
   reload({ quiet = this.quiet } = {}) {
     if (!this.filePath) return;
+    let stat = null;
     try {
-      const mtimeMs = fs.statSync(this.filePath).mtimeMs;
+      stat = fs.statSync(this.filePath);
+      this.seenSignature = signature(stat);
       const normalized = this.normalize(JSON.parse(fs.readFileSync(this.filePath, 'utf8')));
       if (!normalized) throw new TypeError('invalid token document or duplicate stable subdomain');
       this.fileMap = normalized;
-      this.loadedMtimeMs = mtimeMs;
       if (!quiet) logInfo(colorize(ansi.gray, `tokens: ${normalized.size} token(s) from ${this.filePath}`));
     } catch (error) {
       if (error.code === 'ENOENT') {
         if (!quiet) logWarn(`tokens file ${this.filePath} not found; only --token flag tokens work`);
+        this.seenSignature = '';
         this.fileMap = null;
+      } else {
+        logError(`tokens file ${this.filePath} unreadable (${error.message}); keeping previous tokens`);
         return;
       }
-      logError(`tokens file ${this.filePath} unreadable (${error.message}); keeping previous tokens`);
     }
+    for (const fn of this.listeners) fn();
+  }
+
+  // Cheap enough for every unknown key: a stat, and a read only when the file
+  // changed. A key added a moment ago then works on its first attempt.
+  reloadIfChanged() {
+    if (!this.filePath) return false;
+    let current = '';
+    try {
+      current = signature(fs.statSync(this.filePath));
+    } catch {
+      current = '';
+    }
+    if (current === this.seenSignature) return false;
+    this.reload({ quiet: true });
+    return true;
   }
 
   // Picks up edits made outside this process (the `porthop keys` command, a
-  // text editor) without a restart or SIGHUP. onChange runs after a reload.
-  watch(onChange = () => {}, intervalMs = 2000) {
+  // text editor) without a restart or SIGHUP. Listeners run after a reload.
+  watch(intervalMs = 2000) {
     if (!this.filePath || this.watcher) return;
     this.watcher = fs.watchFile(this.filePath, { interval: intervalMs, persistent: false }, (current) => {
-      if (current.mtimeMs === this.loadedMtimeMs) return;
+      if (signature(current) === this.seenSignature) return;
       this.reload();
-      onChange();
     });
   }
 
@@ -110,16 +137,19 @@ export class TokenStore {
     return null;
   }
 
-  find(token) {
+  find(token, { reload = true } = {}) {
     if (typeof token !== 'string' || token.length === 0) return null;
+    const found = TokenStore.findIn(this.fileMap, token) ?? TokenStore.findIn(this.cli, token);
+    if (found || !reload || !this.reloadIfChanged()) return found;
     return TokenStore.findIn(this.fileMap, token) ?? TokenStore.findIn(this.cli, token);
   }
 
   list() {
-    return [...(this.fileMap ?? new Map()).values()].map(({ id, name, subdomain, createdAt }) => ({
+    return [...(this.fileMap ?? new Map()).values()].map(({ id, name, subdomain, allowed_subdomains: allowed, createdAt }) => ({
       id,
       name,
       subdomain,
+      anySubdomain: allowed === undefined,
       createdAt,
     }));
   }
@@ -197,7 +227,7 @@ export class TokenStore {
       fd = undefined;
       fs.renameSync(tempPath, this.filePath);
       this.fileMap = normalized;
-      this.loadedMtimeMs = fs.statSync(this.filePath).mtimeMs;
+      this.seenSignature = signature(fs.statSync(this.filePath));
     } catch (error) {
       if (fd !== undefined) fs.closeSync(fd);
       try { fs.unlinkSync(tempPath); } catch {}
@@ -213,6 +243,12 @@ export class TokenStore {
     }
     this.info(`tokens: ${normalized.size} token(s) updated`);
   }
+}
+
+// Every save renames a new file into place, so the inode changes even when
+// two saves land within the same mtime tick.
+function signature(stat) {
+  return `${stat.mtimeMs}:${stat.size}:${stat.ino}`;
 }
 
 // When root edits the file (for example `sudo porthop keys create`), keep the

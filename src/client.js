@@ -1,11 +1,12 @@
-// porthop client: `porthop http <port>`
+// porthop client: `porthop http <target>`
 //
 // Holds one WebSocket control channel (register/auth) plus a pool of idle
 // data WebSockets. The server pipes public connections into pooled data
-// sockets; on the first bytes the client dials 127.0.0.1:<port> and bridges
-// the two. Survives disconnects with exponential backoff and re-registers
-// the same subdomain.
+// sockets; on the first bytes the client dials the local target (localhost
+// over IPv4 or IPv6, another host, or https) and bridges the two. Survives
+// disconnects with exponential backoff and re-registers the same subdomain.
 import net from 'node:net';
+import tls from 'node:tls';
 import process from 'node:process';
 import { createRequire } from 'node:module';
 import { loadConfig } from './config.js';
@@ -15,11 +16,14 @@ import {
   ansi,
   colorize,
   hhmmss,
-  parsePort,
   parseRequestHead,
   parseResponseStatus,
+  parseTarget,
   rewriteHostHeader,
+  targetHostHeader,
+  targetLabel,
   terminateQuietly,
+  validateBasicAuth,
 } from './util.js';
 
 const require = createRequire(import.meta.url);
@@ -31,9 +35,19 @@ const RECONNECT_MAX_MS = 30_000;
 const UI_REFRESH_MS = 150; // banner redraw coalescing
 const IDLE_REPLACE_COOLDOWN_MS = 500; // dampens replacement loops on breakage
 const LOG_RESYNC_LIMIT = 400; // sanity cap for lines re-printed under the banner
+// The server pings every 20s. Without a ping for this long the connection is
+// dead even if TCP has not noticed (a laptop that slept, a changed network),
+// and the client reconnects instead of showing "connected" forever.
+// PORTHOP_HEARTBEAT_TIMEOUT_MS lets the tests shorten it.
+const HEARTBEAT_TIMEOUT_MS = Number(process.env.PORTHOP_HEARTBEAT_TIMEOUT_MS) || 45_000;
+const HEARTBEAT_CHECK_MS = Math.min(5_000, Math.max(100, Math.floor(HEARTBEAT_TIMEOUT_MS / 3)));
 
-export function runHttpTunnel(targetPortRaw, opts) {
-  const targetPort = parsePort(targetPortRaw, 'local port');
+export function runHttpTunnel(targetRaw, opts) {
+  const target = parseTarget(targetRaw);
+  if (opts.basicAuth !== undefined) {
+    const problem = validateBasicAuth(opts.basicAuth);
+    if (problem) throw new TypeError(`--basic-auth ${problem}`);
+  }
 
   const cfg = loadConfig();
   if (!cfg.authtoken) {
@@ -43,12 +57,13 @@ export function runHttpTunnel(targetPortRaw, opts) {
     throw new TypeError('no server configured. Run: porthop config set-server <host>');
   }
 
-  return new Client(targetPort, opts, cfg).start();
+  return new Client(target, opts, cfg).start();
 }
 
 class Client {
-  constructor(targetPort, opts, cfg) {
-    this.targetPort = targetPort;
+  constructor(target, opts, cfg) {
+    this.target = target;
+    this.targetLabel = targetLabel(target);
     this.opts = opts;
     this.token = String(cfg.authtoken);
     this.scheme = opts.insecure ? 'ws' : 'wss';
@@ -70,10 +85,12 @@ class Client {
     this.lastReplaceAt = 0;
     this.serverHostLabel = String(cfg.server);
     this.inspector = null;
+    this.heartbeat = null;
+    this.lastSeen = 0;
   }
 
   start() {
-    const inspector = this.opts.inspect ? new Inspector(4040) : null;
+    const inspector = this.opts.inspect ? new Inspector({ port: 4040, dial: () => this.dialLocal() }) : null;
     this.inspector = inspector;
     ui.client = this;
     ui.start();
@@ -103,9 +120,18 @@ class Client {
     this.control = ws;
 
     ws.on('open', () => {
-      this.sendJson(ws, { type: 'register', subdomain: this.subdomain, version: VERSION });
+      this.lastSeen = Date.now();
+      this.startHeartbeat(ws);
+      const register = { type: 'register', subdomain: this.subdomain, version: VERSION };
+      if (this.opts.basicAuth !== undefined) register.basicAuth = this.opts.basicAuth;
+      this.sendJson(ws, register);
     });
+    ws.on('ping', () => {
+      this.lastSeen = Date.now();
+    });
+    ws.on('unexpected-response', (request, response) => this.onHandshakeRejected(ws, response));
     ws.on('message', (data, isBinary) => {
+      this.lastSeen = Date.now();
       if (isBinary) return;
       let msg = null;
       try {
@@ -119,17 +145,75 @@ class Client {
       else if (msg.type === 'error') this.onRegisterError(msg);
     });
     ws.on('error', (err) => {
+      if (ws.porthopHandled) return; // already explained
       this.statusDetail = err.message;
       if (err && err.message) ui.log(colorize(ansi.red, `control channel error: ${err.message}`));
     });
     ws.on('close', () => {
+      this.stopHeartbeat();
       if (this.stopping) return;
       this.control = null;
       this.scheduleReconnect();
     });
   }
 
+  startHeartbeat(ws) {
+    this.stopHeartbeat();
+    this.heartbeat = setInterval(() => {
+      if (this.control !== ws || Date.now() - this.lastSeen <= HEARTBEAT_TIMEOUT_MS) return;
+      ws.porthopHandled = true;
+      this.statusDetail = 'the server stopped answering';
+      ui.log(colorize(ansi.yellow, 'the server stopped answering (sleep or network change?); reconnecting'));
+      terminateQuietly(ws);
+    }, HEARTBEAT_CHECK_MS);
+    this.heartbeat.unref();
+  }
+
+  stopHeartbeat() {
+    if (this.heartbeat) {
+      clearInterval(this.heartbeat);
+      this.heartbeat = null;
+    }
+  }
+
+  // The server answered the WebSocket handshake with a plain HTTP status.
+  onHandshakeRejected(ws, response) {
+    ws.porthopHandled = true;
+    const status = response.statusCode;
+    const plain = String(response.headers['content-type'] ?? '').startsWith('text/plain');
+    let body = '';
+    response.setEncoding('utf8');
+    response.on('data', (chunk) => {
+      if (body.length < 512) body += chunk;
+    });
+    response.on('error', () => {});
+    response.on('end', () => {
+      const detail = plain ? body.trim().split('\n')[0].slice(0, 160) : '';
+      if (status === 401) {
+        this.fatal(`the server rejected this auth key (HTTP 401). Get a key from the server's owner, then run: porthop authtoken <KEY> --server ${this.serverHostLabel}`);
+      } else if (status >= 400 && status < 500 && ![408, 425, 429].includes(status)) {
+        this.fatal(`${this.serverHostLabel} answered HTTP ${status}${detail ? ` (${detail})` : ''}; is it the base domain of a porthop server?`);
+      } else {
+        this.statusDetail = `server unavailable (HTTP ${status})`;
+        ui.log(colorize(ansi.yellow, this.statusDetail));
+      }
+      terminateQuietly(ws);
+    });
+  }
+
+  // Unrecoverable: say why and exit with status 1 instead of retrying forever.
+  fatal(message) {
+    if (this.stopping) return;
+    ui.log(colorize(ansi.red, `error: ${message}`));
+    this.stop({ exitCode: 1, quiet: true });
+  }
+
   onRegistered(msg) {
+    const features = Array.isArray(msg.features) ? msg.features : [];
+    if (this.opts.basicAuth !== undefined && !features.includes('basic-auth')) {
+      this.fatal('this server runs a porthop older than 1.1.0 and would ignore --basic-auth, leaving the tunnel public. Upgrade the server or drop --basic-auth.');
+      return;
+    }
     const wasRetrying = this.reconnectAttempt > 0;
     this.reconnectAttempt = 0;
     this.epoch += 1;
@@ -162,6 +246,11 @@ class Client {
   }
 
   onRegisterError(msg) {
+    // Servers before 1.1.0 send no retry flag; keep retrying for them.
+    if (msg.retry === false) {
+      this.fatal(`the server refused the tunnel: ${String(msg.message ?? 'unspecified')}`);
+      return;
+    }
     this.status = 'rejected';
     this.statusDetail = String(msg.message ?? 'unspecified');
     ui.log(colorize(ansi.yellow, `server rejected registration: ${this.statusDetail}`));
@@ -199,9 +288,10 @@ class Client {
     // process's only pending work and must keep the event loop alive.
   }
 
-  stop() {
+  stop({ exitCode = 0, quiet = false } = {}) {
     if (this.stopping) return;
     this.stopping = true;
+    this.stopHeartbeat();
     if (this.reconnectTimer) {
       clearTimeout(this.reconnectTimer);
       this.reconnectTimer = null;
@@ -225,8 +315,27 @@ class Client {
       /* not installed */
     }
     this.inspector?.stop();
-    ui.log(colorize(ansi.gray, 'stopped. Sockets closed, tunnel deregistered'));
-    setTimeout(() => process.exit(0), 500).unref();
+    if (!quiet) ui.log(colorize(ansi.gray, 'stopped. Sockets closed, tunnel deregistered'));
+    process.exitCode = exitCode;
+    setTimeout(() => process.exit(), 500).unref();
+  }
+
+  // A fresh connection to the local target. "localhost" tries IPv6 and IPv4,
+  // so a dev server listening only on ::1 (Vite's default) works too.
+  dialLocal() {
+    const { host, port } = this.target;
+    if (this.target.tls) {
+      // Local services usually run with self-signed certificates.
+      return tls.connect({
+        host,
+        port,
+        autoSelectFamily: true,
+        rejectUnauthorized: false,
+        ALPNProtocols: ['http/1.1'],
+        ...(net.isIP(host) ? {} : { servername: host }),
+      });
+    }
+    return net.connect({ host, port, autoSelectFamily: true });
   }
 
   // ----- data socket pool --------------------------------------------------
@@ -318,22 +427,23 @@ class Client {
       remote: (parsed?.headers.get('x-forwarded-for') ?? '').split(',')[0].trim() || '-',
     };
     entry.meta = meta;
-    this.inspector?.push(meta);
+    entry.record = this.inspector?.record({ remote: meta.remote }) ?? null;
 
     entry.headChunk = this.opts.hostHeader
-      ? rewriteHostHeader(chunk, `localhost:${this.targetPort}`)
+      ? rewriteHostHeader(chunk, targetHostHeader(this.target))
       : chunk;
 
-    const local = net.connect({ host: '127.0.0.1', port: this.targetPort });
+    const local = this.dialLocal();
     entry.local = local;
 
-    local.on('connect', () => {
+    local.on(this.target.tls ? 'secureConnect' : 'connect', () => {
       entry.dialOk = true;
       local.setNoDelay(true);
     });
 
     local.on('data', (responseChunk) => {
       if (meta.status == null) meta.status = parseResponseStatus(responseChunk);
+      entry.record?.response(responseChunk);
       const stream = entry.stream;
       if (!stream || stream.writableEnded || stream.destroyed) return;
       if (!stream.write(responseChunk)) local.pause();
@@ -356,9 +466,10 @@ class Client {
     });
     local.on('error', (err) => {
       const detail = err.code ?? err.message;
+      entry.record?.fail(entry.dialOk ? detail : `could not connect to ${this.targetLabel} (${detail})`);
       ui.log(colorize(ansi.yellow, entry.dialOk
         ? `local socket error: ${detail}`
-        : `local service 127.0.0.1:${this.targetPort} refused (${detail})`));
+        : `local service ${this.targetLabel} refused (${detail})`));
       // Kill the data socket; the server answers a clean 502 to the visitor
       // if nothing had reached it yet.
       terminateQuietly(entry.ws);
@@ -376,6 +487,7 @@ class Client {
     const local = entry.local;
     if (!local || local.destroyed) return terminateQuietly(entry.ws);
     if (local.writableEnded) return terminateQuietly(entry.ws);
+    entry.record?.request(chunk);
     if (!local.write(chunk)) {
       const stream = entry.stream;
       if (stream && !stream.destroyed && !stream.readableEnded) stream.pause();
@@ -394,6 +506,7 @@ class Client {
 
     if (entry.state === 'used') {
       entry.state = 'done';
+      entry.record?.end();
       const duration = entry.t0 ? Date.now() - entry.t0 : 0;
       if (entry.meta) entry.meta.duration = duration;
       this.activeConns = Math.max(0, this.activeConns - 1);
@@ -500,8 +613,9 @@ const ui = {
       `${colorize(ansi.bold, 'porthop')} ${colorize(ansi.gray, `v${VERSION} · ${c.scheme}://${c.serverHostLabel}`)}`,
     );
     lines.push(`  status      ${statusText(c.status, c.statusDetail)}`);
+    const protection = c.opts.basicAuth !== undefined ? colorize(ansi.gray, ' (basic auth)') : '';
     lines.push(
-      `  forwarding  ${c.url ? colorize(ansi.cyan, c.url) : colorize(ansi.yellow, '(registering…)')} → localhost:${c.targetPort}`,
+      `  forwarding  ${c.url ? colorize(ansi.cyan, c.url) : colorize(ansi.yellow, '(registering…)')} → ${c.targetLabel}${protection}`,
     );
     if (c.inspector) {
       lines.push(

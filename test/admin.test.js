@@ -3,6 +3,7 @@ import fs from 'node:fs';
 import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
+import vm from 'node:vm';
 import { once } from 'node:events';
 import { test } from 'node:test';
 import { AdminPanel } from '../src/admin.js';
@@ -155,3 +156,57 @@ function request(port, method, pathname, headers = {}, body = '') {
     request.end(body);
   });
 }
+
+test('admin login limits count each client address, as reported by the local proxy', async (t) => {
+  const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'porthop-panel-limit-'));
+  t.after(() => fs.rmSync(directory, { recursive: true, force: true }));
+  const store = new TokenStore(path.join(directory, 'tokens.json'));
+  const registry = new Map();
+  const panel = new AdminPanel({
+    password: 'right-password',
+    domain: 'panel.test',
+    scheme: 'https',
+    store,
+    registry,
+    onTokenRevoked: () => {},
+  });
+  const server = http.createServer((req, res) => {
+    void panel.handle(req, res, new URL(req.url, 'http://panel.test').pathname);
+  });
+  server.listen(0, '127.0.0.1');
+  await once(server, 'listening');
+  const port = server.address().port;
+  t.after(() => new Promise((resolve) => server.close(resolve)));
+  const login = (password, realIp) => request(port, 'POST', '/_admin/api/login', {
+    Host: 'panel.test',
+    Origin: 'https://panel.test',
+    'Content-Type': 'application/json',
+    'X-Real-IP': realIp,
+  }, JSON.stringify({ password }));
+
+  for (let i = 0; i < 10; i += 1) assert.equal((await login('guess', '198.51.100.9')).status, 401);
+  assert.equal((await login('right-password', '198.51.100.9')).status, 429, 'the guessing address is blocked');
+  const owner = await login('right-password', '203.0.113.20');
+  assert.equal(owner.status, 200, 'the owner, behind the same proxy, still gets in');
+
+  const cookie = owner.headers['set-cookie'][0].split(';')[0];
+  const { csrfToken } = JSON.parse(owner.body);
+  const created = await request(port, 'POST', '/_admin/api/keys', {
+    Host: 'panel.test', Cookie: cookie, Origin: 'https://panel.test', 'Content-Type': 'application/json', 'X-Porthop-CSRF': csrfToken,
+  }, JSON.stringify({ name: 'Wide key', subdomain: 'wideapp', anySubdomain: true }));
+  assert.equal(created.status, 201);
+  const { key, token } = JSON.parse(created.body);
+  assert.equal(key.anySubdomain, true);
+  assert.equal(store.find(token).allowed_subdomains, undefined);
+
+  // Live tunnels show up under their key.
+  registry.set('extra-name', { subdomain: 'extra-name', token, createdAt: Date.now(), basicAuthHash: Buffer.alloc(32), dead: false });
+  const listed = JSON.parse((await request(port, 'GET', '/_admin/api/keys', { Host: 'panel.test', Cookie: cookie })).body).keys;
+  const wide = listed.find((item) => item.id === key.id);
+  assert.equal(wide.active, true);
+  assert.equal(wide.anySubdomain, true);
+  assert.deepEqual(wide.tunnels.map(({ url, basicAuth }) => ({ url, basicAuth })), [{ url: 'https://extra-name.panel.test', basicAuth: true }]);
+
+  const script = await request(port, 'GET', '/_admin/app.js', { Host: 'panel.test' });
+  assert.doesNotThrow(() => new vm.Script(script.body), 'the panel script parses');
+});

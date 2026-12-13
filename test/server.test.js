@@ -168,7 +168,7 @@ test('auth token owns its stable subdomain across fresh registrations', async ()
   await waitFor(() => !server.registry.has('stableapp'));
   const second = await connectAndRegister();
   await waitFor(() => !server.registry.has('stableapp'));
-  await assert.rejects(connectAndRegister('unrestricted-test-token', 'stableapp'), /reserved for another token/);
+  await assert.rejects(connectAndRegister('unrestricted-test-token', 'stableapp'), /reserved for another key/);
 
   assert.equal(first.subdomain, 'stableapp');
   assert.equal(second.subdomain, 'stableapp');

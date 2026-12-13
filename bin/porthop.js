@@ -102,22 +102,26 @@ function cmdHttp(argv) {
     options: {
       subdomain: { type: 'string' },
       'host-header': { type: 'string' },
+      'basic-auth': { type: 'string' },
       'no-inspect': { type: 'boolean' },
       insecure: { type: 'boolean' },
     },
     allowPositionals: true,
     strict: true,
   });
-  if (positionals.length !== 1) fail('usage: porthop http <localPort> [--subdomain name] [--host-header rewrite] [--no-inspect]');
+  if (positionals.length !== 1) {
+    fail('usage: porthop http <port | host:port | https://host:port> [--subdomain name] [--basic-auth user:pass] [--host-header rewrite] [--no-inspect]');
+  }
   if (values['host-header'] != null && values['host-header'] !== 'rewrite') {
     fail('--host-header only accepts "rewrite"');
   }
-  const localPort = positionals[0];
-  if (!/^\d+$/.test(String(localPort))) fail(`local port "${localPort}" is not numeric`);
+  // The environment keeps the password out of the process list.
+  const basicAuth = values['basic-auth'] ?? (process.env.PORTHOP_BASIC_AUTH || undefined);
   import('../src/client.js')
-    .then(({ runHttpTunnel }) => runHttpTunnel(localPort, {
+    .then(({ runHttpTunnel }) => runHttpTunnel(positionals[0], {
       subdomain: values.subdomain,
       hostHeader: values['host-header'],
+      basicAuth,
       inspect: !values['no-inspect'],
       insecure: values.insecure,
     }))
@@ -190,8 +194,14 @@ function cmdKeys(argv) {
           process.stdout.write('no keys yet. Create one: porthop keys create --name <label>\n');
           return;
         }
+        const rows = [['ID', 'NAME', 'SUBDOMAIN', 'CREATED']];
         for (const key of keys) {
-          process.stdout.write(`${key.id}  ${key.name}  ${key.subdomain ?? '-'}  ${key.createdAt ?? ''}\n`);
+          const subdomain = `${key.subdomain ?? '(random)'}${key.anySubdomain ? ' +any' : ''}`;
+          rows.push([key.id, key.name, subdomain, key.createdAt?.slice(0, 10) ?? '-']);
+        }
+        const widths = rows[0].map((_, column) => Math.max(...rows.map((row) => row[column].length)));
+        for (const row of rows) {
+          process.stdout.write(`${row.map((cell, column) => cell.padEnd(widths[column])).join('  ').trimEnd()}\n`);
         }
         return;
       }
@@ -267,26 +277,27 @@ function cmdConfig(argv) {
 
 function printUsage() {
   process.stdout.write(
-    `porthop v${VERSION}, a tiny self-hosted ngrok
+    `porthop v${VERSION}, a small self-hosted ngrok
 
-  server side (on your VPS):
+  on your computer:
+    porthop authtoken <KEY> --server tunnel.example.com
+    porthop http 3000                          # public HTTPS URL -> localhost:3000
+    porthop http 3000 --subdomain myapp        # ask for a fixed subdomain
+    porthop http 192.168.1.20:8080             # forward to another host
+    porthop http https://localhost:8443        # a local HTTPS service (cert not checked)
+    porthop http 3000 --basic-auth user:pass   # visitors need a password (or PORTHOP_BASIC_AUTH)
+    porthop http 3000 --host-header rewrite    # the app sees Host: localhost:3000
+    porthop http 3000 --no-inspect             # no inspector at http://127.0.0.1:4040
+    porthop http 3000 --insecure               # ws:// to a server without TLS (local testing)
+    porthop config show | porthop config set-server <host>
+
+  on the server:
     porthop server --domain tunnel.example.com [--port 8080] [--host 0.0.0.0]
-                    [--tokens tokens.json] [--token <t>]... [--ask-port 8081]
-                    [--scheme http]
-    porthop keys create --name laptop               # prints a new auth key once
-    porthop keys list | porthop keys revoke <id>    # keys take --tokens <file>
+                   [--tokens tokens.json] [--token <key>]... [--ask-port 8081] [--scheme http]
+    porthop keys create [--name laptop] [--subdomain name] [--any-subdomain] [--json]
+    porthop keys list [--json] | porthop keys revoke <id>    # --tokens <file> or $PORTHOP_TOKENS
 
-  client side (on your machine):
-    porthop authtoken <TOKEN> --server tunnel.example.com
-    porthop config set-server tunnel.example.com      # plain host, optional :port
-    porthop config show
-    porthop http 8081                                 # random 6-char subdomain
-    porthop http 3000 --subdomain myapp               # request a fixed subdomain
-    porthop http 3000 --host-header rewrite           # rewrite Host: localhost:3000
-    porthop http 3000 --no-inspect                    # disable the 127.0.0.1:4040 UI
-    porthop http 3000 --insecure                      # use ws:// (dev against localhost)
-
-  help: porthop help | porthop <cmd> ... --help via man page of this README
+  docs: https://github.com/nopeion/porthop#readme
 `,
   );
 }

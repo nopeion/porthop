@@ -23,7 +23,13 @@ import {
   parsePortOrZero,
   stripHostPort,
   subdomainFromHost,
-  parseRequestHead,
+  inspectRequestHead,
+  buildForwardHead,
+  headerValue,
+  BodyFramer,
+  validateBasicAuth,
+  hashSecret,
+  basicAuthMatches,
   randomSubdomain,
   tokensMatch,
   errors,
@@ -49,7 +55,14 @@ const PING_INTERVAL_MS = 20_000; // control/data liveness sweep
 const RATE_LIMIT_PER_SEC = 100; // new visitor connections per tunnel
 const MAX_TUNNELS_PER_TOKEN = 5;
 const MAX_TAKE_TRIES = 8; // stale pooled sockets skipped before giving up
+const TAKEOVER_PROBE_MS = 2_500; // how long a previous session gets to answer a ping
+const UPGRADE_HOLD_MAX = 64 * 1024; // visitor bytes held until an upgrade is answered
+const END_GRACE_MS = 10_000; // a refused visitor connection is dropped after this
+// Advertised to clients so they can refuse options an older server would
+// silently ignore (an unprotected tunnel when --basic-auth was asked for).
+const FEATURES = ['basic-auth', 'takeover', 'error-codes'];
 const STATUS_TEXT = { 400: 'Bad Request', 401: 'Unauthorized', 403: 'Forbidden', 404: 'Not Found', 408: 'Request Timeout', 426: 'Upgrade Required' };
+const LF = 0x0a;
 
 // Simple token bucket: RATE_LIMIT_PER_SEC new connections per tunnel per second.
 class TokenBucket {
@@ -70,11 +83,12 @@ class TokenBucket {
 
 // One registered tunnel: the control socket plus its pool of idle data sockets.
 class Tunnel {
-  constructor({ subdomain, token, name, control }) {
+  constructor({ subdomain, token, name, control, basicAuthHash = null }) {
     this.subdomain = subdomain;
     this.token = token;
     this.name = name;
     this.control = control;
+    this.basicAuthHash = basicAuthHash;
     this.idle = []; // pooled data WebSockets
     this.waiters = new Set(); // public connections waiting for a pool socket
     this.bucket = new TokenBucket();
@@ -147,21 +161,22 @@ export function runServer(opts) {
     if (typeof t === 'string' && t.length > 0 && !/\s/.test(t)) cliTokens.push(t);
   }
 
+  const registry = new Map(); // subdomain -> Tunnel
+  const publicConns = new Set();
+  const internalConns = new Set();
+  let shuttingDown = false;
+
   const store = new TokenStore(tokensPath, cliTokens);
-  const reloadTokens = () => {
-    store.reload();
-    closeRevokedTunnels();
-  };
-  store.watch(closeRevokedTunnels, opts.tokensWatchIntervalMs ?? 2000);
+  // Every reload (file watcher, SIGHUP, an unknown key that made the store
+  // look again) closes the tunnels of keys that are gone.
+  store.onChange(closeRevokedTunnels);
+  store.watch(opts.tokensWatchIntervalMs ?? 2000);
+  const reloadTokens = () => store.reload();
   try {
     process.on('SIGHUP', reloadTokens);
   } catch {
     /* platforms without SIGHUP */
   }
-  const registry = new Map(); // subdomain -> Tunnel
-  const publicConns = new Set();
-  const internalConns = new Set();
-  let shuttingDown = false;
 
   // Requests to the bare domain (or to localhost when testing without Caddy)
   // belong to the control plane.
@@ -190,6 +205,9 @@ export function runServer(opts) {
     }
   }
 
+  // Answers a visitor connection with a complete error response. Whatever the
+  // visitor still sends is read and dropped, so its FIN arrives and the
+  // half-open socket closes; a peer that never closes is cut off later.
   function connEnd(conn, buf) {
     if (conn?._porthopHeadOnly && Buffer.isBuffer(buf)) {
       const separator = buf.indexOf('\r\n\r\n');
@@ -197,7 +215,10 @@ export function runServer(opts) {
     }
     if (conn && !conn.destroyed && !conn.writableEnded) {
       try {
+        conn.removeAllListeners('data');
+        conn.resume();
         conn.end(buf);
+        setTimeout(() => destroyQuietly(conn), END_GRACE_MS).unref();
         return;
       } catch {
         /* fall through */
@@ -206,9 +227,39 @@ export function runServer(opts) {
     destroyQuietly(conn);
   }
 
-  function rejectRegister(ws, message, code = 1008) {
-    sendWsJson(ws, { type: 'error', message });
-    closeQuietly(ws, code, message.slice(0, 120));
+  // retry tells the client whether trying again can help (a subdomain still
+  // held by a dying session) or not (a subdomain the key may never use).
+  function rejectRegister(ws, message, { code = 'rejected', retry = false } = {}) {
+    sendWsJson(ws, { type: 'error', message, code, retry });
+    closeQuietly(ws, 1008, message.slice(0, 120));
+  }
+
+  // Resolves true when ws answers a ping within ms.
+  function probeControl(ws, ms) {
+    return new Promise((resolve) => {
+      if (ws.readyState !== WebSocket.OPEN) {
+        resolve(false);
+        return;
+      }
+      let timer = null;
+      const done = (alive) => {
+        clearTimeout(timer);
+        ws.off('pong', onPong);
+        ws.off('close', onClose);
+        resolve(alive);
+      };
+      const onPong = () => done(true);
+      const onClose = () => done(false);
+      timer = setTimeout(() => done(false), ms);
+      timer.unref();
+      ws.on('pong', onPong);
+      ws.on('close', onClose);
+      try {
+        ws.ping();
+      } catch {
+        done(false);
+      }
+    });
   }
 
   function destroyTunnel(tunnel) {
@@ -222,7 +273,7 @@ export function runServer(opts) {
   // serving the tunnels it already opened.
   function closeRevokedTunnels() {
     for (const tunnel of [...registry.values()]) {
-      if (!store.find(tunnel.token)) destroyTunnel(tunnel);
+      if (!store.find(tunnel.token, { reload: false })) destroyTunnel(tunnel);
     }
   }
 
@@ -265,8 +316,12 @@ export function runServer(opts) {
         }
       }
       if (!msg) return terminateQuietly(ws);
-      if (ws.tunnel) return terminateQuietly(ws); // one registration per socket
-      if (msg.type !== 'register') return rejectRegister(ws, 'unknown message; expected register');
+      // One registration per socket, including one still being decided.
+      if (ws.tunnel || ws.registering) return terminateQuietly(ws);
+      if (msg.type !== 'register') {
+        return rejectRegister(ws, 'unknown message; expected register', { code: 'protocol' });
+      }
+      ws.registering = true;
       handleRegister(ws, msg);
     });
   }
@@ -274,31 +329,50 @@ export function runServer(opts) {
   function handleRegister(ws, msg) {
     const entry = ws.tokenEntry;
     if (!entry) return closeQuietly(ws, 1008, 'unauthenticated');
+    if (ws.readyState !== WebSocket.OPEN) return undefined;
+
+    let basicAuthHash = null;
+    if (msg.basicAuth !== undefined) {
+      const problem = validateBasicAuth(msg.basicAuth);
+      if (problem) return rejectRegister(ws, `--basic-auth ${problem}`, { code: 'invalid_basic_auth' });
+      basicAuthHash = hashSecret(msg.basicAuth);
+    }
 
     let subdomain = typeof msg.subdomain === 'string' ? msg.subdomain.toLowerCase().trim() : undefined;
     if (subdomain === '') subdomain = undefined;
     if (subdomain === undefined) subdomain = entry.subdomain;
 
-    if (subdomain !== undefined && !SUBDOMAIN_RE.test(subdomain)) {
-      return rejectRegister(
-        ws,
-        `invalid subdomain "${subdomain}". Must match ${SUBDOMAIN_RE} and not be reserved`,
-      );
-    }
-    if (subdomain !== undefined && RESERVED_SUBDOMAINS.has(subdomain)) {
-      return rejectRegister(ws, `subdomain "${subdomain}" is reserved`);
-    }
-    if (subdomain !== undefined && store.isReservedForOtherToken(ws.token, subdomain)) {
-      return rejectRegister(ws, `subdomain "${subdomain}" is reserved for another token`);
-    }
-    if (subdomain !== undefined && entry.allowed_subdomains && !entry.allowed_subdomains.includes(subdomain) && subdomain !== entry.subdomain) {
-      return rejectRegister(ws, `subdomain "${subdomain}" is not allowed for your token`);
-    }
-    if (subdomain !== undefined && registry.has(subdomain)) {
-      return rejectRegister(ws, `subdomain "${subdomain}" is already in use`);
+    if (subdomain !== undefined) {
+      if (!SUBDOMAIN_RE.test(subdomain)) {
+        return rejectRegister(
+          ws,
+          `invalid subdomain "${subdomain}": use 3-32 characters from a-z, 0-9 and -`,
+          { code: 'invalid_subdomain' },
+        );
+      }
+      if (RESERVED_SUBDOMAINS.has(subdomain)) {
+        return rejectRegister(ws, `subdomain "${subdomain}" is reserved`, { code: 'reserved' });
+      }
+      if (store.isReservedForOtherToken(ws.token, subdomain)) {
+        return rejectRegister(ws, `subdomain "${subdomain}" is reserved for another key`, { code: 'reserved' });
+      }
+      if (entry.allowed_subdomains && !entry.allowed_subdomains.includes(subdomain) && subdomain !== entry.subdomain) {
+        return rejectRegister(ws, `subdomain "${subdomain}" is not allowed for your key`, { code: 'not_allowed' });
+      }
+      const existing = registry.get(subdomain);
+      if (existing) {
+        if (!tokensMatch(existing.token, ws.token)) {
+          return rejectRegister(ws, `subdomain "${subdomain}" is already in use`, { code: 'in_use', retry: true });
+        }
+        return takeOver(ws, msg, existing);
+      }
     }
     if (countTunnelsFor(ws.token) >= MAX_TUNNELS_PER_TOKEN) {
-      return rejectRegister(ws, `token limit reached (max ${MAX_TUNNELS_PER_TOKEN} simultaneous tunnels)`);
+      return rejectRegister(
+        ws,
+        `key limit reached (max ${MAX_TUNNELS_PER_TOKEN} simultaneous tunnels)`,
+        { code: 'limit', retry: true },
+      );
     }
 
     if (subdomain === undefined) {
@@ -309,7 +383,11 @@ export function runServer(opts) {
         )
         : null;
       if (wanted && wanted.length === 0) {
-        return rejectRegister(ws, 'every subdomain allowed for your token is currently in use');
+        return rejectRegister(
+          ws,
+          'every subdomain allowed for your key is currently in use',
+          { code: 'in_use', retry: true },
+        );
       }
       for (let i = 0; i < 12; i += 1) {
         const cand = wanted ? wanted[Math.floor(Math.random() * wanted.length)] : randomSubdomain(6);
@@ -320,16 +398,46 @@ export function runServer(opts) {
       }
     }
     if (subdomain === undefined) {
-      return rejectRegister(ws, 'could not assign a free subdomain, try again');
+      return rejectRegister(ws, 'could not assign a free subdomain, try again', { code: 'no_free_subdomain', retry: true });
     }
 
-    const tunnel = new Tunnel({ subdomain, token: ws.token, name: entry.name, control: ws });
+    const tunnel = new Tunnel({ subdomain, token: ws.token, name: entry.name, control: ws, basicAuthHash });
     ws.tunnel = tunnel;
+    ws.registering = false;
     registry.set(subdomain, tunnel);
 
     const url = `${scheme}://${subdomain}.${domainRaw}`;
-    sendWsJson(ws, { type: 'registered', url, subdomain });
-    logInfo(`${colorize(ansi.cyan, subdomain)}: tunnel registered (${entry.name}) -> ${colorize(ansi.bold, url)}`);
+    sendWsJson(ws, { type: 'registered', url, subdomain, server: VERSION, features: FEATURES });
+    const protection = basicAuthHash ? ' with basic auth' : '';
+    logInfo(`${colorize(ansi.cyan, subdomain)}: tunnel registered (${entry.name})${protection} -> ${colorize(ansi.bold, url)}`);
+    return undefined;
+  }
+
+  // The same key asks for a subdomain it already holds. Usually that is the
+  // same client after a sleep or a network change, whose old connection died
+  // without a close and would otherwise block the name for up to 40 seconds.
+  // A previous session that still answers a ping keeps it.
+  function takeOver(ws, msg, existing) {
+    const busy = () => rejectRegister(
+      ws,
+      `subdomain "${existing.subdomain}" is already served by another running client with this key`,
+      { code: 'in_use_by_key', retry: false },
+    );
+    if (ws.takeoverTried) return busy();
+    ws.takeoverTried = true;
+    void probeControl(existing.control, TAKEOVER_PROBE_MS).then((alive) => {
+      if (ws.readyState !== WebSocket.OPEN || ws.tunnel) return;
+      if (registry.get(existing.subdomain) === existing) {
+        if (alive) {
+          busy();
+          return;
+        }
+        logInfo(`${colorize(ansi.cyan, existing.subdomain)}: previous session stopped answering; handing over to the new one`);
+        destroyTunnel(existing);
+      }
+      handleRegister(ws, msg);
+    });
+    return undefined;
   }
 
   // ----- data sockets (the idle pool) --------------------------------------
@@ -436,7 +544,7 @@ export function runServer(opts) {
   function rejectPlain(socket, status, text) {
     try {
       socket.write(
-        `HTTP/1.1 ${status} ${STATUS_TEXT[status]} \r\nConnection: close\r\nContent-Length: ${text.length}\r\n\r\n${text}`,
+        `HTTP/1.1 ${status} ${STATUS_TEXT[status]}\r\nContent-Type: text/plain; charset=utf-8\r\nConnection: close\r\nContent-Length: ${Buffer.byteLength(text)}\r\n\r\n${text}`,
       );
     } catch {
       /* ignore */
@@ -458,70 +566,96 @@ export function runServer(opts) {
     conn.resume();
   }
 
-  function routePublic(conn, host, buffered, method) {
-    conn._porthopHeadOnly = method === 'HEAD';
+  function routePublic(conn, host, buffered, info) {
+    conn._porthopHeadOnly = info.method === 'HEAD';
     const sub = subdomainFromHost(host, baseDomain);
     if (sub === undefined || sub === null || sub === '') {
       return connEnd(conn, errors.notFound());
     }
-    conn.setTimeout(0); // head-wait timer no longer applies while proxying
     const tunnel = registry.get(sub);
     if (!tunnel || tunnel.dead) {
       return connEnd(conn, errors.notFound());
     }
+    if (tunnel.basicAuthHash && !basicAuthMatches(headerValue(info, 'authorization'), tunnel.basicAuthHash)) {
+      return connEnd(conn, errors.authRequired());
+    }
     if (!tunnel.bucket.take()) {
       return connEnd(conn, errors.tooMany());
     }
-    acquireAndProxy(conn, tunnel, buffered, MAX_TAKE_TRIES);
+    const request = {
+      info,
+      head: buildForwardHead(info, { stripAuthorization: Boolean(tunnel.basicAuthHash) }),
+      rest: buffered.subarray(info.headLength),
+    };
+    return acquireAndProxy(conn, tunnel, request, MAX_TAKE_TRIES);
   }
 
-  function acquireAndProxy(conn, tunnel, buffered, triesLeft) {
+  function acquireAndProxy(conn, tunnel, request, triesLeft) {
     const dataWs = tunnel.poolTake();
     if (!dataWs) {
-      return waitForIdle(conn, tunnel, buffered, triesLeft);
+      return waitForIdle(conn, tunnel, request, triesLeft);
     }
     if (dataWs.readyState !== WebSocket.OPEN) {
       // Stale pooled socket: prune and retry with the next one.
       terminateQuietly(dataWs);
-      if (triesLeft > 0) return acquireAndProxy(conn, tunnel, buffered, triesLeft - 1);
+      if (triesLeft > 0) return acquireAndProxy(conn, tunnel, request, triesLeft - 1);
       return connEnd(conn, errors.unavailable());
     }
     sendWsJson(tunnel.control, { type: 'need_more' });
-    startProxy(conn, tunnel, dataWs, buffered);
+    return startProxy(conn, tunnel, dataWs, request);
   }
 
   // Visitor arrived on an empty pool: give the client up to 3s to deliver a
-  // fresh data socket, otherwise answer 503.
-  function waitForIdle(conn, tunnel, buffered, triesLeft) {
+  // fresh data socket, otherwise answer 503. The visitor socket stays paused
+  // meanwhile, so body bytes wait in the kernel instead of being dropped.
+  function waitForIdle(conn, tunnel, request, triesLeft) {
     let settled = false;
     const timer = setTimeout(() => settle(null), WAIT_FOR_IDLE_MS);
     const waiter = {
       notify: null,
     };
     const settle = (ws) => {
-      if (settled) return;
+      if (settled) return undefined;
       settled = true;
       clearTimeout(timer);
       tunnel.waiters.delete(waiter);
-      if (conn.destroyed || conn.writableEnded) return;
+      if (conn.destroyed || conn.writableEnded) return terminateQuietly(ws);
       if (!ws) {
         return connEnd(conn, tunnel.dead ? errors.sessionEnded() : errors.unavailable());
       }
       if (ws.readyState !== WebSocket.OPEN) {
         // Raced with a dying socket: retry the acquire loop instead of
         // answering 503 for a transient miss.
-        if (triesLeft > 0) return acquireAndProxy(conn, tunnel, buffered, triesLeft - 1);
+        if (triesLeft > 0) return acquireAndProxy(conn, tunnel, request, triesLeft - 1);
         return connEnd(conn, errors.unavailable());
       }
       sendWsJson(tunnel.control, { type: 'need_more' });
-      startProxy(conn, tunnel, ws, buffered);
+      return startProxy(conn, tunnel, ws, request);
     };
     waiter.notify = settle;
     tunnel.waiters.add(waiter);
   }
 
-  function startProxy(conn, tunnel, dataWs, buffered) {
+  // Pumps one request into one data socket and its response back.
+  //
+  // Visitor bytes after the head go through `phase`:
+  //   body    the request's own body, counted by a BodyFramer
+  //   await   an upgrade request: bytes are held until the response shows
+  //           whether the local service switched protocols
+  //   opaque  an upgraded connection (WebSocket, CONNECT): everything flows
+  //   done    the request is complete. Anything more is a further request,
+  //           which is dropped: the connection ends with this response, so
+  //           a proxy that reuses connections sends it on a new one, routed
+  //           by its own Host.
+  function startProxy(conn, tunnel, dataWs, request) {
+    const { info } = request;
     const state = { visitorGotBytes: false, responseEnded: false, finished: false };
+    const framer = new BodyFramer(info.bodyMode, info.contentLength);
+    let phase = info.upgrade ? 'await' : 'body';
+    if (phase === 'body' && framer.done) phase = 'done';
+    const held = [];
+    let heldBytes = 0;
+    let statusProbe = info.upgrade ? Buffer.alloc(0) : null;
 
     const finish = () => {
       if (state.finished) return;
@@ -537,7 +671,7 @@ export function runServer(opts) {
     };
 
     // Manual bidirectional pump (not pipe) so FIN handling stays explicit:
-    //  * the buffered request head (+ any early body bytes) is pushed first,
+    //  * the request head is pushed first, then the body as it arrives,
     //  * visitor FIN ("end") is NOT forwarded. HTTP message ends are
     //    in-band, and a half-closed request must not break the response,
     //  * local FIN (data socket read ends) flushes remaining bytes and ends
@@ -555,15 +689,42 @@ export function runServer(opts) {
       if (state.visitorGotBytes && !wsStream.destroyed && !wsStream.readableEnded) return;
       finish();
     });
-    wsStream.on('data', (chunk) => {
-      if (state.finished) return;
+
+    const toVisitor = (chunk) => {
       state.visitorGotBytes = true;
       if (!conn.write(chunk)) wsStream.pause();
+    };
+    // Visitor reads stay paused while the tunnel's write buffer is full.
+    let tunnelBlocked = false;
+    const wantVisitorBytes = () => !state.finished
+      && !tunnelBlocked
+      && !(phase === 'await' && heldBytes >= UPGRADE_HOLD_MAX);
+
+    wsStream.on('data', (chunk) => {
+      if (state.finished) return;
+      if (statusProbe) {
+        // Enough of the status line to tell 101 from anything else.
+        statusProbe = Buffer.concat([statusProbe, chunk]);
+        if (statusProbe.length < 13 && !statusProbe.includes(LF)) return;
+        const probe = statusProbe;
+        statusProbe = null;
+        settleUpgrade(/^HTTP\/1\.[01] 101\D/.test(probe.latin1Slice(0, 13)));
+        toVisitor(probe);
+        return;
+      }
+      toVisitor(chunk);
     });
     wsStream.on('drain', () => {
-      if (!state.finished) conn.resume();
+      tunnelBlocked = false;
+      if (wantVisitorBytes()) conn.resume();
     });
     wsStream.on('end', () => {
+      if (statusProbe?.length) {
+        const probe = statusProbe;
+        statusProbe = null;
+        settleUpgrade(false);
+        toVisitor(probe);
+      }
       if (state.finished || !state.visitorGotBytes) return;
       state.responseEnded = true;
       if (!conn.writableEnded) {
@@ -578,25 +739,66 @@ export function runServer(opts) {
     wsStream.on('error', finish);
     dataWs.on('error', finish);
 
-    conn.on('data', (chunk) => {
-      if (state.finished || wsStream.destroyed || wsStream.writableEnded) return;
-      if (!wsStream.write(chunk)) conn.pause();
-    });
+    const toTunnel = (chunk) => {
+      if (wsStream.destroyed || wsStream.writableEnded) return;
+      if (!wsStream.write(chunk)) {
+        tunnelBlocked = true;
+        conn.pause();
+      }
+    };
+    const fromVisitor = (chunk) => {
+      if (state.finished) return;
+      if (phase === 'opaque') {
+        toTunnel(chunk);
+        return;
+      }
+      if (phase === 'await') {
+        held.push(chunk);
+        heldBytes += chunk.length;
+        if (heldBytes >= UPGRADE_HOLD_MAX) conn.pause();
+        return;
+      }
+      if (phase === 'body') {
+        const n = framer.consume(chunk);
+        if (n > 0) toTunnel(n === chunk.length ? chunk : chunk.subarray(0, n));
+        if (framer.done) phase = 'done';
+      }
+      // phase 'done': dropped (see above).
+    };
+    // The local service answered an upgrade request: on 101 the connection
+    // becomes opaque; otherwise the request was an ordinary one after all.
+    function settleUpgrade(upgraded) {
+      if (phase !== 'await') return;
+      if (upgraded) {
+        phase = 'opaque';
+      } else {
+        phase = framer.done ? 'done' : 'body';
+      }
+      const pending = held.splice(0);
+      heldBytes = 0;
+      for (const chunk of pending) fromVisitor(chunk);
+      if (wantVisitorBytes()) conn.resume();
+    }
+
+    conn.on('data', fromVisitor);
     conn.on('drain', () => {
       if (!state.finished) wsStream.resume();
     });
     conn.on('error', finish);
     conn.on('close', finish);
 
-    if (!wsStream.destroyed && wsStream.writable) {
-      try {
-        wsStream.write(buffered);
-      } catch {
-        finish();
-      }
-    } else {
+    if (wsStream.destroyed || !wsStream.writable) {
       finish();
+      return;
     }
+    try {
+      if (!wsStream.write(request.head)) tunnelBlocked = true;
+    } catch {
+      finish();
+      return;
+    }
+    if (request.rest.length > 0) fromVisitor(request.rest);
+    if (wantVisitorBytes()) conn.resume();
   }
 
   function onPublicConnection(conn) {
@@ -644,17 +846,19 @@ export function runServer(opts) {
       conn.setTimeout(0);
       conn.removeAllListeners('timeout');
       conn.removeListener('data', onData);
+      // Further bytes wait until the connection has somewhere to go.
+      conn.pause();
 
-      const parsed = parseRequestHead(acc);
-      const host = parsed ? parsed.headers.get('host') : undefined;
-      if (!parsed || !parsed.method || !host) {
-        return connEnd(conn, errors.badRequest());
+      const info = inspectRequestHead(acc);
+      if (!info?.ok) {
+        connEnd(conn, errors.badRequest());
+        return;
       }
-      const hostName = stripHostPort(host);
+      const hostName = stripHostPort(info.host);
       if (isInternalHost(hostName)) {
         routeInternal(conn, acc);
       } else {
-        routePublic(conn, hostName, acc, parsed.method);
+        routePublic(conn, hostName, acc, info);
       }
     };
     conn.on('data', onData);
@@ -722,8 +926,17 @@ export function runServer(opts) {
       } catch {
         /* raced with close */
       }
-      for (const ws of tunnel.idle) {
-        if (!ws.isAlive) continue; // its 'close' handler prunes the pool
+      // An idle socket that missed its pong is dead even if TCP has not
+      // noticed (NAT timeout, network change): a visitor handed to it would
+      // hang. Drop it and ask the client for a replacement.
+      let pruned = 0;
+      for (const ws of [...tunnel.idle]) {
+        if (!ws.isAlive) {
+          tunnel.poolRemove(ws);
+          terminateQuietly(ws);
+          pruned += 1;
+          continue;
+        }
         ws.isAlive = false;
         try {
           ws.ping();
@@ -731,8 +944,9 @@ export function runServer(opts) {
           /* raced with close */
         }
       }
+      for (let i = 0; i < pruned; i += 1) sendWsJson(c, { type: 'need_more' });
     }
-  }, PING_INTERVAL_MS);
+  }, opts.pingIntervalMs ?? PING_INTERVAL_MS);
   pingTimer.unref();
 
   // -----------------------------------------------------------------------
