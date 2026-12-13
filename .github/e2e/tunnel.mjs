@@ -38,6 +38,7 @@ const local = http.createServer((req, res) => {
     req.on('end', () => res.end(`${size} ${hash.digest('hex')}`));
     return;
   }
+  res.writeHead(200, { 'Content-Type': 'text/plain; charset=utf-8' });
   res.end(`hello from ${req.url}`);
 });
 new WebSocketServer({ server: local, path: '/ws' }).on('connection', (ws) => {

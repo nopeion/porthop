@@ -9,6 +9,7 @@ import {
   parseTarget,
   targetHostHeader,
   targetLabel,
+  tokensMatch,
   validateBasicAuth,
 } from '../src/util.js';
 
@@ -129,4 +130,14 @@ test('basic auth credentials are validated and compared by hash', () => {
   assert.equal(basicAuthMatches(header('ann:wrong'), hash), false);
   assert.equal(basicAuthMatches(`bearer ${Buffer.from('ann:s3cret').toString('base64')}`, hash), false);
   assert.equal(basicAuthMatches(undefined, hash), false);
+});
+
+test('tokensMatch compares a presented value with a stored secret exactly', () => {
+  assert.equal(tokensMatch('s3cret-value', 's3cret-value'), true);
+  assert.equal(tokensMatch('s3cret-valuE', 's3cret-value'), false);
+  assert.equal(tokensMatch('s3cret', 's3cret-value'), false);
+  assert.equal(tokensMatch('s3cret-value-and-more', 's3cret-value'), false);
+  assert.equal(tokensMatch('ünïcode', 'ünïcode'), true);
+  assert.equal(tokensMatch('', ''), false);
+  assert.equal(tokensMatch(undefined, 'x'), false);
 });

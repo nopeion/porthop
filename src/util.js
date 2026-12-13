@@ -518,13 +518,15 @@ export function tryParseJson(str) {
   }
 }
 
-// Constant-time string comparison: hash both sides into fixed-length digests
-// first (avoids the equal-length requirement and gives uniform timing).
+// Constant-time comparison of a presented value `a` with a stored secret `b`.
+// The work always covers all of `b` (compared with itself when the lengths
+// differ), so the time depends on neither `a` nor where the two differ.
 export function tokensMatch(a, b) {
   if (typeof a !== 'string' || typeof b !== 'string' || a.length === 0 || b.length === 0) return false;
-  const ha = crypto.createHash('sha256').update(a).digest();
-  const hb = crypto.createHash('sha256').update(b).digest();
-  return crypto.timingSafeEqual(ha, hb);
+  const presented = Buffer.from(a);
+  const secret = Buffer.from(b);
+  const sameLength = presented.length === secret.length;
+  return crypto.timingSafeEqual(sameLength ? presented : secret, secret) && sameLength;
 }
 
 export function escapeHtml(s) {
