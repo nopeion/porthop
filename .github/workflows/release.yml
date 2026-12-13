@@ -1,0 +1,47 @@
+name: release
+
+# Push a tag such as v1.1.0 (matching package.json) to publish that version
+# to npm and create the GitHub release from its CHANGELOG.md entry.
+#
+# Publishing uses npm trusted publishing: no npm token is stored here. It
+# needs a one-time setting on npmjs.com, under the package's Settings ->
+# Trusted publishing: GitHub Actions, user nopeion, repository porthop,
+# workflow release.yml. npm then adds a provenance statement on its own.
+
+on:
+  push:
+    tags: ['v*.*.*']
+
+permissions:
+  contents: read
+
+jobs:
+  publish:
+    name: Publish ${{ github.ref_name }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: write # the GitHub release
+      id-token: write # npm trusted publishing
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24
+          registry-url: https://registry.npmjs.org
+      - name: The tag matches package.json
+        run: test "v$(node -p 'require("./package.json").version')" = "$GITHUB_REF_NAME"
+      - name: The changelog has an entry for it
+        run: grep -q "^## \[${GITHUB_REF_NAME#v}\]" CHANGELOG.md
+      - run: npm ci
+      - run: npm test
+      - name: An npm recent enough for trusted publishing
+        run: npm install -g npm@latest
+      - run: npm publish
+      - name: GitHub release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          version=${GITHUB_REF_NAME#v}
+          awk -v v="$version" '$0 ~ "^## \\[" v "\\]" { found = 1; next } /^## \[/ { if (found) exit } found' CHANGELOG.md >"$RUNNER_TEMP/notes.md"
+          gh release create "$GITHUB_REF_NAME" --verify-tag --title "porthop $version" --notes-file "$RUNNER_TEMP/notes.md"

@@ -18,7 +18,7 @@ basis. Please give a fix time to ship before disclosing the problem publicly.
 
 ## Supported versions
 
-Only the latest commit on `main` receives security fixes.
+Security fixes go into the latest release on npm and the `main` branch.
 
 ## Scope
 
