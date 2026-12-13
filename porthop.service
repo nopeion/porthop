@@ -1,5 +1,6 @@
-# Example unit for a manual install. deploy/install.sh writes an equivalent
-# unit for you; replace tunnel.example.com with your base domain.
+# Example unit for running porthop without the installer, after
+# `npm install -g porthop`. deploy/install.sh writes its own unit; replace
+# tunnel.example.com with your base domain.
 [Unit]
 Description=porthop tunnel server
 After=network-online.target
@@ -8,10 +9,9 @@ Wants=network-online.target
 [Service]
 User=porthop
 Group=porthop
-WorkingDirectory=/opt/porthop/current
-EnvironmentFile=-/opt/porthop/.revision.env
+WorkingDirectory=/var/lib/porthop
 EnvironmentFile=-/etc/porthop/admin.env
-ExecStart=/usr/bin/node bin/porthop.js server --domain tunnel.example.com --host 127.0.0.1 --port 8080 --tokens /var/lib/porthop/tokens.json --ask-port 0
+ExecStart=/usr/bin/env porthop server --domain tunnel.example.com --host 127.0.0.1 --port 8080 --tokens /var/lib/porthop/tokens.json --ask-port 0
 ExecReload=/bin/kill -HUP $MAINPID
 Restart=always
 RestartSec=3

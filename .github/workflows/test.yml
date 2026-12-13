@@ -7,6 +7,11 @@ on:
 permissions:
   contents: read
 
+defaults:
+  run:
+    # Explicit bash adds pipefail, so `installer | tee log` fails when the installer does.
+    shell: bash
+
 jobs:
   test:
     name: Node ${{ matrix.node }} on ${{ matrix.os }}
@@ -48,8 +53,13 @@ jobs:
       - uses: actions/setup-node@v7
         with:
           node-version: 24
+      - run: npm ci
       - name: Build the package
         run: npm pack --pack-destination "$RUNNER_TEMP"
+      - name: Free ports 80/443 as on a fresh server
+        run: |
+          sudo systemctl stop apache2 nginx 2>/dev/null || true
+          sudo ss -ltnp '( sport = :80 or sport = :443 or sport = :8080 )'
       - name: Fake DNS and a trusted wildcard certificate
         run: bash .github/e2e/fake-tls.sh porthop.test
       - name: Install
@@ -64,7 +74,7 @@ jobs:
       - name: A key made with sudo porthop keys works without a restart
         run: |
           key=$(sudo porthop keys create --name ci-laptop --json | jq -r .token)
-          test "$(stat -c %U:%G /var/lib/porthop/tokens.json)" = porthop:porthop
+          test "$(sudo stat -c %U:%G /var/lib/porthop/tokens.json)" = porthop:porthop
           sleep 3
           node .github/e2e/tunnel.mjs "$key" porthop.test
       - name: Upgrade in place
@@ -83,4 +93,6 @@ jobs:
         if: failure()
         run: |
           sudo journalctl -u porthop -n 80 --no-pager || true
-          sudo nginx -T 2>/dev/null | tail -60 || true
+          sudo systemctl status nginx --no-pager -l | tail -20 || true
+          sudo journalctl -u nginx -n 30 --no-pager || true
+          sudo ss -ltnp || true

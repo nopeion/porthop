@@ -347,16 +347,28 @@ function requestTunnelAsset(serverPort, pathname, host, options = {}) {
       agent: false,
     }, (response) => {
       const chunks = [];
+      let received = 0;
       if (options.slowReadMs) {
         response.pause();
         setTimeout(() => response.resume(), options.slowReadMs);
       }
-      response.on('data', (chunk) => chunks.push(chunk));
+      response.on('data', (chunk) => {
+        chunks.push(chunk);
+        received += chunk.length;
+      });
       response.on('end', () => resolve({
         status: response.statusCode,
         headers: response.headers,
         body: Buffer.concat(chunks),
       }));
+      // A body cut short (for example by the idle timeout below) ends with
+      // 'close' and no 'end'; report it instead of waiting forever.
+      response.on('close', () => {
+        if (!response.complete) {
+          const expected = response.headers['content-length'] ?? '?';
+          reject(new Error(`${options.method ?? 'GET'} ${pathname} via ${host}: body stopped after ${received} of ${expected} bytes`));
+        }
+      });
     });
     request.setTimeout(10_000, () => request.destroy(new Error('tunnel request timed out')));
     request.once('error', reject);

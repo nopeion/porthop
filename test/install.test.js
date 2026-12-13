@@ -16,6 +16,12 @@ test('installer writes the revision systemd will pass to the health check', () =
   assert.match(healthCheck, /grep -Fq "\$REVISION"/);
 });
 
+test('the version the server reports matches package.json', async () => {
+  const { VERSION } = await import('../src/util.js');
+  const pkg = JSON.parse(fs.readFileSync(new URL('../package.json', import.meta.url), 'utf8'));
+  assert.equal(VERSION, pkg.version);
+});
+
 test('installer only runs once bash has read all of it (safe under curl | bash)', () => {
   const script = fs.readFileSync(new URL('../deploy/install.sh', import.meta.url), 'utf8');
   const lines = script.trimEnd().split('\n');

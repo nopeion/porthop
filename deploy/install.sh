@@ -11,6 +11,8 @@
 # certificate.
 set -Eeuo pipefail
 umask 022
+# Name the command whenever set -e stops the script, so no failure is silent.
+trap 'printf "porthop installer: line %s failed: %s\n" "$LINENO" "$BASH_COMMAND" >&2' ERR
 
 PROG='porthop installer'
 APP_ROOT=/opt/porthop
@@ -189,12 +191,16 @@ preflight() {
   [[ ! -e $AVAILABLE && ! -L $ENABLED ]] || fail "an Nginx site for $DOMAIN already exists"
   [[ ! -e $RENEW_HOOK ]] || fail "a Certbot renewal hook already exists at $RENEW_HOOK"
   if ss -H -ltn "( sport = :$PORT )" | grep -q .; then fail "port $PORT is in use; choose another with --port"; fi
-  if ! command -v nginx >/dev/null; then
-    if ss -H -ltn '( sport = :80 or sport = :443 )' | grep -q .; then
-      fail 'ports 80/443 are used by another web server; put Nginx in front of it or free the ports'
+  # Nginx must be able to own 80/443: either it already serves them, or they
+  # are free for it.
+  if ! command -v nginx >/dev/null || ! systemctl is-active --quiet nginx; then
+    local busy
+    busy=$(ss -H -ltnp '( sport = :80 or sport = :443 )' | { grep -oE 'users:\(\("[^"]+"' || true; } | cut -d'"' -f2 | sort -u | tr '\n' ' ')
+    if [[ -n $busy ]]; then
+      fail "ports 80/443 are used by: ${busy% }; stop that service or put Nginx in front of it"
     fi
-    return 0
   fi
+  command -v nginx >/dev/null || return 0
   nginx -t >/dev/null 2>&1 || fail 'the existing Nginx configuration is invalid; fix it first'
   local dump
   dump=$(nginx -T 2>/dev/null)
@@ -220,7 +226,7 @@ preflight() {
 install_node() {
   local base=https://nodejs.org/dist/latest-v$NODE_MAJOR.x sums file sha version dir tmp
   sums=$(curl -fsSL "$base/SHASUMS256.txt") || fail 'could not reach nodejs.org'
-  file=$(printf '%s\n' "$sums" | grep -oE "node-v[0-9]+\.[0-9]+\.[0-9]+-linux-$NODE_ARCH\.tar\.xz$" | head -1)
+  file=$(printf '%s\n' "$sums" | { grep -oE "node-v[0-9]+\.[0-9]+\.[0-9]+-linux-$NODE_ARCH\.tar\.xz$" || true; } | head -1)
   [[ -n $file ]] || fail "no Node.js $NODE_MAJOR build found for linux-$NODE_ARCH"
   sha=$(printf '%s\n' "$sums" | awk -v f="$file" '$2 == f { print $1 }')
   version=${file#node-}
@@ -245,7 +251,7 @@ install_release() {
   BUILD_DIR=$(mktemp -d "$APP_ROOT/releases/.build-XXXXXXXX")
   say "installing $PACKAGE"
   (cd "$BUILD_DIR" && PATH="$APP_ROOT/node/bin:$PATH" npm install --prefix "$BUILD_DIR" \
-    --omit=dev --ignore-scripts --no-audit --no-fund --loglevel=error "$PACKAGE" </dev/null >/dev/null) \
+    --omit=dev --ignore-scripts --no-audit --no-fund --no-update-notifier --loglevel=error "$PACKAGE" </dev/null >/dev/null) \
     || fail "npm could not install $PACKAGE"
   pkg_dir=$BUILD_DIR/node_modules/porthop
   [[ -f $pkg_dir/bin/porthop.js ]] || fail "$PACKAGE is not the porthop package"
@@ -412,8 +418,8 @@ HOOK
 # "http2 on" needs Nginx 1.25.1+; Ubuntu 22.04/24.04 ship 1.18/1.24.
 fix_http2_for_old_nginx() {
   local v
-  v=$(nginx -v 2>&1 | grep -oE '[0-9]+\.[0-9]+\.[0-9]+' | head -1)
-  if printf '%s\n%s\n' "$v" 1.25.1 | sort -V -C; then
+  v=$(nginx -v 2>&1 | { grep -oE '[0-9]+\.[0-9]+\.[0-9]+' || true; } | head -1)
+  if [[ -n $v ]] && printf '%s\n%s\n' "$v" 1.25.1 | sort -V -C; then
     sed -i -e '/^    http2 on;$/d' -e 's/listen 443 ssl;/listen 443 ssl http2;/' -e 's/listen \[::\]:443 ssl;/listen [::]:443 ssl http2;/' "$AVAILABLE"
   fi
 }
@@ -577,8 +583,11 @@ main() {
     open_firewall
   fi
   start_and_check
-  systemctl enable --now nginx >/dev/null 2>&1
-  systemctl reload nginx
+  if ! systemctl enable --now nginx >/dev/null 2>&1; then
+    journalctl -u nginx -n 20 --no-pager >&2 || true
+    fail 'Nginx did not start (see the log above)'
+  fi
+  systemctl reload nginx || fail 'Nginx did not reload'
   check_https
   if ! has_keys; then create_first_key; fi
   if [[ $ACTION == install ]]; then
