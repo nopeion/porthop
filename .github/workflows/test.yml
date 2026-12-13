@@ -21,7 +21,7 @@ jobs:
       fail-fast: false
       matrix:
         os: [ubuntu-latest, windows-latest]
-        node: [20, 22, 24]
+        node: [20, 22, 24, 26]
     steps:
       - uses: actions/checkout@v7
       - uses: actions/setup-node@v7
@@ -47,7 +47,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-24.04, ubuntu-22.04]
+        os: [ubuntu-26.04, ubuntu-24.04, ubuntu-22.04, ubuntu-24.04-arm]
     steps:
       - uses: actions/checkout@v7
       - uses: actions/setup-node@v7
@@ -56,6 +56,14 @@ jobs:
       - run: npm ci
       - name: Build the package
         run: npm pack --pack-destination "$RUNNER_TEMP"
+      - name: The certificate packages exist for this release
+        # CI brings its own certificate, so the installer never runs certbot
+        # here; at least make sure it could install it.
+        run: |
+          sudo apt-get update -qq
+          for package in certbot python3-certbot-dns-cloudflare; do
+            test -n "$(apt-cache madison "$package")" || { echo "$package is not available"; exit 1; }
+          done
       - name: Free ports 80/443 as on a fresh server
         run: |
           sudo systemctl stop apache2 nginx 2>/dev/null || true
@@ -64,18 +72,17 @@ jobs:
         run: bash .github/e2e/fake-tls.sh porthop.test
       - name: Install
         run: |
-          sudo bash deploy/install.sh --domain porthop.test --email ci@example.com \
+          sudo bash deploy/install.sh --domain porthop.test \
             --package "$(ls "$RUNNER_TEMP"/porthop-*.tgz)" | tee "$RUNNER_TEMP/install.log"
       - name: Tunnel with the printed key
         run: |
           key=$(grep -oE 'authtoken [0-9a-f]{64}' "$RUNNER_TEMP/install.log" | head -1 | cut -d' ' -f2)
           url=$(sed -n 's/^That key also has a stable URL: //p' "$RUNNER_TEMP/install.log")
           node .github/e2e/tunnel.mjs "$key" porthop.test "$url"
-      - name: A key made with sudo porthop keys works without a restart
+      - name: A key made with sudo porthop keys works at once
         run: |
           key=$(sudo porthop keys create --name ci-laptop --json | jq -r .token)
           test "$(sudo stat -c %U:%G /var/lib/porthop/tokens.json)" = porthop:porthop
-          sleep 3
           node .github/e2e/tunnel.mjs "$key" porthop.test
       - name: Upgrade in place
         run: |

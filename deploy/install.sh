@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
-# porthop installer for an Ubuntu 22.04 or 24.04 server.
+# porthop installer for an Ubuntu (22.04 or newer) or Debian (12 or newer) server.
 #
 #   curl -fsSL https://raw.githubusercontent.com/nopeion/porthop/main/deploy/install.sh \
-#     | sudo bash -s -- --domain tunnel.example.com --email you@example.com
+#     | sudo bash -s -- --domain tunnel.example.com
 #
 # It installs Node.js and porthop under /opt/porthop, points <domain> and
 # *.<domain> at this server through Cloudflare DNS, gets a wildcard
@@ -23,7 +23,7 @@ SERVICE_FILE=/etc/systemd/system/porthop.service
 WRAPPER=/usr/local/bin/porthop
 CF_INI=/etc/letsencrypt/porthop-cloudflare.ini
 MARKER='# managed by porthop installer'
-NODE_MAJOR=24
+NODE_MAJOR=26
 NODE=$APP_ROOT/node/bin/node
 
 DOMAIN=${PORTHOP_DOMAIN:-}
@@ -45,10 +45,10 @@ PREV_REVISION_ENV=''
 
 usage() {
   cat <<'USAGE'
-Usage: install.sh [--domain <host>] [--email <address>] [options]
+Usage: install.sh [--domain <host>] [options]
 
   --domain <host>     base domain; tunnels get <name>.<host>
-  --email <address>   Let's Encrypt account email
+  --email <address>   Let's Encrypt account email (optional)
   --ip <ipv4>         public IPv4 for the DNS records (detected if omitted)
   --port <port>       local port for the porthop server (default 8080)
   --package <spec>    npm package to install (default porthop@latest)
@@ -129,10 +129,15 @@ check_system() {
   [[ -r /etc/os-release ]] || fail 'cannot identify the operating system'
   # shellcheck source=/dev/null
   . /etc/os-release
-  case "${ID:-}:${VERSION_ID:-}" in
-    ubuntu:22.04 | ubuntu:24.04) ;;
-    *) fail "this installer supports Ubuntu 22.04 and 24.04 (found ${PRETTY_NAME:-an unknown system})" ;;
+  local oldest
+  case "${ID:-}" in
+    ubuntu) oldest=22.04 ;;
+    debian) oldest=12 ;;
+    *) fail "this installer supports Ubuntu 22.04+ and Debian 12+ (found ${PRETTY_NAME:-an unknown system})" ;;
   esac
+  if [[ -z ${VERSION_ID:-} ]] || ! printf '%s\n%s\n' "$oldest" "$VERSION_ID" | sort -V -C; then
+    fail "this installer needs ${ID^} $oldest or newer (found ${PRETTY_NAME:-an unknown version})"
+  fi
   case $(uname -m) in
     x86_64) NODE_ARCH=x64 ;;
     aarch64) NODE_ARCH=arm64 ;;
@@ -180,8 +185,11 @@ collect_inputs() {
     [[ -n $CF_TOKEN ]] || ask CF_TOKEN 'Cloudflare API token with Zone:Read and DNS:Edit (input hidden): ' secret
     [[ -n $CF_TOKEN ]] || fail "a Cloudflare API token is needed for the wildcard certificate (or put a certificate in /etc/letsencrypt/live/$DOMAIN/)"
     [[ $CF_TOKEN != *[[:space:]]* ]] || fail 'the Cloudflare API token must not contain whitespace'
-    [[ -n $EMAIL ]] || ask EMAIL "Email for Let's Encrypt notices: "
-    [[ $EMAIL =~ ^[^[:space:]@]+@[^[:space:]@]+\.[^[:space:]@]+$ ]] || fail "a valid --email is required for Let's Encrypt"
+    # Let's Encrypt stopped sending expiry mail in 2025, so the address is
+    # optional; it only matters for the rare policy notice.
+    if [[ -n $EMAIL && ! $EMAIL =~ ^[^[:space:]@]+@[^[:space:]@]+\.[^[:space:]@]+$ ]]; then
+      fail "\"$EMAIL\" is not an email address"
+    fi
   fi
 }
 
@@ -296,7 +304,9 @@ issue_certificate() {
   (umask 077 && printf 'dns_cloudflare_api_token = %s\n' "$CF_TOKEN" >"$CF_INI")
   chmod 600 "$CF_INI"
   say "requesting a wildcard certificate for $DOMAIN from Let's Encrypt"
-  certbot certonly --non-interactive --agree-tos --email "$EMAIL" \
+  local account=(--register-unsafely-without-email)
+  [[ -z $EMAIL ]] || account=(--email "$EMAIL")
+  certbot certonly --non-interactive --agree-tos "${account[@]}" \
     --dns-cloudflare --dns-cloudflare-credentials "$CF_INI" \
     --dns-cloudflare-propagation-seconds 30 \
     -d "$DOMAIN" -d "*.$DOMAIN" </dev/null >/dev/null \
