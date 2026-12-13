@@ -18,6 +18,8 @@ const { WebSocket, WebSocketServer } = require('ws');
 const token = 'stable-subdomain-test-token';
 const largePayload = Buffer.alloc(1024 * 1024);
 for (let i = 0; i < largePayload.length; i += 1) largePayload[i] = i % 251;
+const hugePayload = Buffer.alloc(8 * 1024 * 1024);
+for (let i = 0; i < hugePayload.length; i += 1) hugePayload[i] = (i * 7) % 253;
 let server;
 let port;
 let tempDir;
@@ -197,6 +199,16 @@ test('client replenishes the data socket pool under repeated asset requests', as
       });
       return;
     }
+    if (req.url === '/huge') {
+      // Ends right after the body (the request asked for Connection: close),
+      // so the data socket closes while a slow visitor is still reading.
+      res.writeHead(200, {
+        'Content-Type': 'application/octet-stream',
+        'Content-Length': hugePayload.length,
+      });
+      res.end(hugePayload);
+      return;
+    }
     if (req.url === '/large') {
       res.writeHead(200, {
         'Content-Type': 'application/octet-stream',
@@ -267,6 +279,13 @@ test('client replenishes the data socket pool under repeated asset requests', as
       assert.equal(concurrent[i].status, 200);
       assert.equal(concurrent[i].body.toString(), `/parallel-${i}`);
     }
+
+    // The response tail must survive the data socket closing while the
+    // visitor still holds back the stream.
+    const huge = await requestTunnelAsset(port, '/huge', 'pooltest.porthop.test', { throttleMs: 2 });
+    assert.equal(huge.status, 200);
+    assert.equal(huge.body.length, hugePayload.length);
+    assert.equal(huge.body.equals(hugePayload), true);
 
     const large = await requestTunnelAsset(port, '/large', 'pooltest.porthop.test', { slowReadMs: 500 });
     assert.equal(large.status, 200);
@@ -351,6 +370,12 @@ function requestTunnelAsset(serverPort, pathname, host, options = {}) {
       if (options.slowReadMs) {
         response.pause();
         setTimeout(() => response.resume(), options.slowReadMs);
+      }
+      if (options.throttleMs) {
+        response.on('data', () => {
+          response.pause();
+          setTimeout(() => response.resume(), options.throttleMs);
+        });
       }
       response.on('data', (chunk) => {
         chunks.push(chunk);

@@ -545,9 +545,16 @@ export function runServer(opts) {
     //  * abrupt close/error on either side destroys everything (no leaks).
     const wsStream = createWebSocketStream(dataWs);
     // A terminated data socket does not always surface through the Duplex
-    // stream events, so watch the WebSocket's own 'close' to guarantee the
-    // 502/teardown path runs.
-    dataWs.on('close', finish);
+    // stream events (ws creates it with emitClose: false), so watch the
+    // WebSocket's own 'close' to guarantee the 502/teardown path runs.
+    // Once response bytes are flowing, though, ws has just pushed EOF into
+    // wsStream and its 'end' handler below must finish the job: the last
+    // bytes can still sit in wsStream (paused for a slow visitor) or in
+    // conn's write buffer, and finish() would destroy conn and cut them off.
+    dataWs.on('close', () => {
+      if (state.visitorGotBytes && !wsStream.destroyed && !wsStream.readableEnded) return;
+      finish();
+    });
     wsStream.on('data', (chunk) => {
       if (state.finished) return;
       state.visitorGotBytes = true;
