@@ -189,3 +189,44 @@ test('a running server picks up added keys and drops tunnels of revoked ones', a
   await waitFor(() => !server.registry.has(key.subdomain), 'the revoked key\'s tunnel to close');
   await closed;
 });
+
+test('the client prints its URL even when the first attempt was rejected', async (t) => {
+  const directory = tempDir(t, 'porthop-late-');
+  const tokens = path.join(directory, 'tokens.json');
+  fs.writeFileSync(tokens, '{"schema_version":1,"tokens":{}}\n');
+  const port = await freePort();
+  const server = runServer({
+    port,
+    host: '127.0.0.1',
+    domain: 'late.test',
+    scheme: 'http',
+    'ask-port': 0,
+    tokens,
+    tokensWatchIntervalMs: 50,
+  });
+  t.after(() => server.stop());
+
+  const home = path.join(directory, 'home');
+  fs.mkdirSync(path.join(home, '.config', 'porthop'), { recursive: true });
+  const token = 'late-key-0123456789abcdef';
+  fs.writeFileSync(path.join(home, '.config', 'porthop', 'config.json'), JSON.stringify({
+    server: `127.0.0.1:${port}`,
+    authtoken: token,
+  }));
+  // Piped output, as under a service manager or in a log file.
+  const child = spawn(process.execPath, [cliPath, 'http', '9', '--no-inspect', '--insecure'], {
+    env: { ...process.env, HOME: home, USERPROFILE: home, NO_COLOR: '1' },
+    stdio: ['ignore', 'pipe', 'pipe'],
+  });
+  t.after(() => child.kill());
+  let output = '';
+  child.stdout.on('data', (chunk) => { output += chunk; });
+  child.stderr.on('data', (chunk) => { output += chunk; });
+
+  await waitFor(() => /401/.test(output), 'the first attempt to be rejected');
+  fs.writeFileSync(tokens, JSON.stringify({
+    schema_version: 1,
+    tokens: { [token]: { name: 'late', subdomain: 'latecomer' } },
+  }));
+  await waitFor(() => output.includes('tunnel ready: http://latecomer.late.test'), 'the URL after a retry', 10_000);
+});

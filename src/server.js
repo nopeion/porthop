@@ -746,12 +746,16 @@ export function runServer(opts) {
     logInfo(colorize(ansi.gray, `pid ${process.pid}. Ctrl+C to shutdown`));
   });
 
-  function shutdown() {
+  // A signal ends the process; stop() (tests, embedding) only closes this
+  // server and leaves the process alone.
+  function shutdown({ exitProcess = true } = {}) {
     if (shuttingDown) return;
     shuttingDown = true;
     logInfo(colorize(ansi.gray, `shutting down at ${hhmmss()} …`));
     clearInterval(pingTimer);
     process.removeListener('SIGHUP', reloadTokens);
+    process.removeListener('SIGINT', onSignal);
+    process.removeListener('SIGTERM', onSignal);
     store.unwatch();
     for (const tunnel of registry.values()) tunnel.destroy(); // deregisters + kills pools
     try {
@@ -770,17 +774,21 @@ export function runServer(opts) {
     publicConns.clear();
     for (const socket of internalConns) destroyQuietly(socket);
     internalConns.clear();
+    if (!exitProcess) return;
     // Event loop drains on its own; this is just insurance against stragglers.
     setTimeout(() => process.exit(0), 500).unref();
     // allow pending writes to flush before force-exit
     setTimeout(() => process.exit(0), 2500).unref();
   }
 
-  process.on('SIGINT', shutdown);
-  process.on('SIGTERM', shutdown);
+  function onSignal() {
+    shutdown();
+  }
+  process.on('SIGINT', onSignal);
+  process.on('SIGTERM', onSignal);
 
   return {
-    stop: shutdown,
+    stop: () => shutdown({ exitProcess: false }),
     registry,
   };
 }

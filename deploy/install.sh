@@ -472,6 +472,14 @@ create_first_key() {
     "$NODE" "$APP_ROOT/current/node_modules/porthop/bin/porthop.js" keys create --name owner --any-subdomain --json </dev/null)
   FIRST_KEY=$("$NODE" -p 'JSON.parse(process.argv[1]).token' "$json")
   FIRST_URL=$("$NODE" -p 'JSON.parse(process.argv[1]).url' "$json")
+  FIRST_KEY_ID=$("$NODE" -p 'JSON.parse(process.argv[1]).id' "$json")
+}
+
+# A key nobody has seen must not outlive a failed installation.
+revoke_unseen_key() {
+  [[ -n ${FIRST_KEY_ID:-} && -x $NODE ]] || return 0
+  (cd / && runuser -u porthop -- env PORTHOP_TOKENS="$DATA_DIR/tokens.json" \
+    "$NODE" "$APP_ROOT/current/node_modules/porthop/bin/porthop.js" keys revoke "$FIRST_KEY_ID" </dev/null >/dev/null 2>&1) || true
 }
 
 cleanup_old() {
@@ -495,6 +503,7 @@ on_exit() {
     if [[ $ACTION == install ]]; then
       printf '%s: undoing the partial installation\n' "$PROG" >&2
       systemctl disable --now porthop >/dev/null 2>&1 || true
+      revoke_unseen_key
       remove_if_managed "$SERVICE_FILE" "$WRAPPER" "$AVAILABLE" "$RENEW_HOOK"
       if [[ -L $ENABLED ]]; then rm -f "$ENABLED"; fi
       rm -rf -- "$APP_ROOT"
@@ -581,6 +590,8 @@ main() {
     fix_http2_for_old_nginx
     nginx -t >/dev/null 2>&1 || { nginx -t; fail 'Nginx rejected the porthop site'; }
     open_firewall
+    # Before the server starts, so the printed key works the moment it shows.
+    if ! has_keys; then create_first_key; fi
   fi
   start_and_check
   if ! systemctl enable --now nginx >/dev/null 2>&1; then
@@ -589,7 +600,6 @@ main() {
   fi
   systemctl reload nginx || fail 'Nginx did not reload'
   check_https
-  if ! has_keys; then create_first_key; fi
   if [[ $ACTION == install ]]; then
     printf 'DOMAIN=%s\nPORT=%s\n' "$DOMAIN" "$PORT" >"$STATE_FILE"
     chmod 644 "$STATE_FILE"
@@ -598,6 +608,7 @@ main() {
   cleanup_old
   if [[ $ACTION == upgrade ]]; then
     say "porthop upgraded to $PKG_VERSION"
+    has_keys || printf 'no auth keys yet; create one with: sudo porthop keys create --name laptop\n'
   else
     print_summary
   fi

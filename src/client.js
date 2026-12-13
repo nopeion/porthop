@@ -64,6 +64,7 @@ class Client {
     this.totalConns = 0;
     this.activeConns = 0;
     this.url = null;
+    this.announced = false;
     this.status = 'connecting';
     this.statusDetail = '';
     this.lastReplaceAt = 0;
@@ -147,11 +148,15 @@ class Client {
     }
     this.pendingOpens = 0;
 
+    // Without a terminal the banner is printed once, before registration, so
+    // this line is the only place the URL appears: print it even when the
+    // first attempts failed.
     ui.log(
-      wasRetrying
-        ? colorize(ansi.green, `reconnected, re-registered ${this.subdomain}`)
+      wasRetrying && this.announced
+        ? colorize(ansi.green, `reconnected: ${this.url}`)
         : colorize(ansi.bold, `tunnel ready: ${this.url}`),
     );
+    this.announced = true;
     // Fill the idle pool.
     for (let i = 0; i < POOL_SIZE; i += 1) this.openDataSocket();
   }
