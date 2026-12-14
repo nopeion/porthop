@@ -4,7 +4,13 @@ Notable changes to porthop. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and versions follow
 [Semantic Versioning](https://semver.org/).
 
-## [1.1.0] - 2026-12-14
+## [1.1.1] - 2026-12-14
+
+The first npm release of the changes below. Version 1.1.0 was tagged but
+never became installable: npm held its publish for a maintainer's approval
+(staged publishing), and it was not approved in time. Releases are now
+staged on purpose and approved by hand.
+
 
 ### Security
 
@@ -58,5 +64,5 @@ Notable changes to porthop. The format follows
 
 First release.
 
-[1.1.0]: https://github.com/nopeion/porthop/releases/tag/v1.1.0
+[1.1.1]: https://github.com/nopeion/porthop/releases/tag/v1.1.1
 [1.0.0]: https://www.npmjs.com/package/porthop/v/1.0.0

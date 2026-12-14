@@ -37,5 +37,9 @@ Security problems go through [SECURITY.md](SECURITY.md), not public issues.
 2. Run `npm version <x.y.z> --no-git-tag-version` and set `VERSION` in
    `src/util.js` to the same value (a test checks that they match).
 3. Commit, push, then tag and push the tag: `git tag v<x.y.z> && git push origin v<x.y.z>`.
-   The release workflow tests the tag, publishes it to npm with provenance
-   and creates the GitHub release from the changelog entry.
+   The release workflow tests the tag, stages it on npm with provenance and
+   creates the GitHub release from the changelog entry.
+4. Approve the staged version, which asks for your 2FA:
+   `npm stage list porthop`, then `npm stage approve <stage-id>` (or use the
+   Staged Packages tab on npmjs.com). Do it soon: an unapproved stage expires
+   and its version number cannot be used again.

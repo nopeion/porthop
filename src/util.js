@@ -2,7 +2,7 @@ import crypto from 'node:crypto';
 import net from 'node:net';
 import process from 'node:process';
 
-export const VERSION = '1.1.0';
+export const VERSION = '1.1.1';
 export const RESERVED_SUBDOMAINS = new Set(['www', 'api', 'porthop', 'admin']);
 export const SUBDOMAIN_RE = /^[a-z0-9-]{3,32}$/;
 

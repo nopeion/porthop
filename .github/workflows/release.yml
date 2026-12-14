@@ -1,12 +1,17 @@
 name: release
 
-# Push a tag such as v1.1.0 (matching package.json) to publish that version
-# to npm and create the GitHub release from its CHANGELOG.md entry.
+# Push a tag such as v1.1.1 (matching package.json) to stage that version on
+# npm and create the GitHub release from its CHANGELOG.md entry.
 #
-# Publishing uses npm trusted publishing: no npm token is stored here. It
-# needs a one-time setting on npmjs.com, under the package's Settings ->
-# Trusted publishing: GitHub Actions, user nopeion, repository porthop,
-# workflow release.yml. npm then adds a provenance statement on its own.
+# The workflow stages the package with npm trusted publishing (no npm token
+# is stored here; npm adds a provenance statement). A staged version becomes
+# installable only after a maintainer approves it with two-factor
+# authentication: `npm stage list porthop`, then `npm stage approve <id>`,
+# or the Staged Packages tab on npmjs.com. Unapproved stages expire, and npm
+# never accepts their version number again.
+#
+# One-time setup, already done for porthop:
+#   npm trust github porthop --file release.yml --repo nopeion/porthop --allow-publish
 
 on:
   push:
@@ -14,6 +19,11 @@ on:
 
 permissions:
   contents: read
+
+defaults:
+  run:
+    # pipefail, so a failed `npm stage publish | tee` fails the step.
+    shell: bash
 
 jobs:
   publish:
@@ -37,7 +47,19 @@ jobs:
       - run: npm test
       - name: An npm recent enough for trusted publishing
         run: npm install -g npm@latest
-      - run: npm publish
+      - name: Stage the package on npm
+        run: |
+          npm stage publish . 2>&1 | tee "$RUNNER_TEMP/stage.log"
+          {
+            echo "### porthop ${GITHUB_REF_NAME#v} is staged on npm"
+            echo
+            echo 'It is not installable until a maintainer approves it with 2FA:'
+            echo
+            echo '    npm stage list porthop'
+            echo '    npm stage approve <stage-id>'
+            echo
+            echo 'or on npmjs.com, in the package'"'"'s Staged Packages tab.'
+          } >>"$GITHUB_STEP_SUMMARY"
       - name: GitHub release
         env:
           GH_TOKEN: ${{ github.token }}
