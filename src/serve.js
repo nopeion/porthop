@@ -51,13 +51,15 @@ const LISTING_CSS = `.files{max-width:720px;margin:0 auto;padding:40px 24px 80px
 .files .empty{color:var(--muted);font-family:var(--sans)}`;
 
 export async function startStaticServer(folder) {
+  // The same realpath as resolveInside() below: on Windows the JS and native
+  // versions expand short names (C:\Users\RUNNER~1) differently.
   let root;
   try {
-    root = fs.realpathSync(path.resolve(folder));
+    root = await fs.promises.realpath(path.resolve(folder));
   } catch {
     throw new TypeError(`${folder} does not exist`);
   }
-  if (!fs.statSync(root).isDirectory()) throw new TypeError(`${folder} is not a folder`);
+  if (!(await fs.promises.stat(root)).isDirectory()) throw new TypeError(`${folder} is not a folder`);
 
   const server = http.createServer((req, res) => {
     handle(root, req, res).catch(() => {
