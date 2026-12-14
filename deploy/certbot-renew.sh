@@ -1,10 +1,12 @@
 #!/usr/bin/env bash
 set -euo pipefail
-if [[ "${RENEWED_LINEAGE:-}" != /etc/letsencrypt/live/tunl.nopeion.dev ]]; then
-  exit 0
-fi
+# porthop.nopeion.dev serves the tunnels; tunl.nopeion.dev only redirects to it.
+case "${RENEWED_LINEAGE:-}" in
+  /etc/letsencrypt/live/porthop.nopeion.dev | /etc/letsencrypt/live/tunl.nopeion.dev) ;;
+  *) exit 0 ;;
+esac
 if nginx -t; then
   systemctl reload nginx
 else
-  printf '%s tunl cert renewed but nginx -t failed; not reloading\n' "$(date -Is)" >&2
+  printf '%s porthop cert renewed but nginx -t failed; not reloading\n' "$(date -Is)" >&2
 fi

@@ -81,40 +81,54 @@ install_units() {
 
 install_edge() {
   local src="$1"
-  local cert=/etc/letsencrypt/live/tunl.nopeion.dev/fullchain.pem
-  local key=/etc/letsencrypt/live/tunl.nopeion.dev/privkey.pem
-  local avail=/etc/nginx/sites-available/tunl.nopeion.dev
-  local enabled=/etc/nginx/sites-enabled/tunl.nopeion.dev
-  [[ -f "$src/tunl.nopeion.dev.conf" ]] || return 0
+  local cert=/etc/letsencrypt/live/porthop.nopeion.dev/fullchain.pem
+  local key=/etc/letsencrypt/live/porthop.nopeion.dev/privkey.pem
+  local avail=/etc/nginx/sites-available/porthop.nopeion.dev
+  local enabled=/etc/nginx/sites-enabled/porthop.nopeion.dev
+  # The site this one replaced. Its tunl.nopeion.dev names now redirect from
+  # the porthop site, so both must never be enabled together.
+  local old_avail=/etc/nginx/sites-available/tunl.nopeion.dev
+  local old_enabled=/etc/nginx/sites-enabled/tunl.nopeion.dev
+  [[ -f "$src/porthop.nopeion.dev.conf" ]] || return 0
   if [[ ! -f "$cert" || ! -f "$key" ]]; then
     printf '%s TLS certificate missing, nginx site left unchanged\n' "$(date -Is)"
     return 0
   fi
-  if [[ -f "$enabled" ]] && cmp -s "$src/tunl.nopeion.dev.conf" "$avail"; then
+  if [[ -f "$enabled" && ! -e "$old_enabled" ]] && cmp -s "$src/porthop.nopeion.dev.conf" "$avail"; then
     return 0
   fi
-  local backup=''
+  local backup='' old_backup=''
   if [[ -f "$avail" ]]; then
     backup=$(mktemp)
     cp -a "$avail" "$backup"
   fi
-  install -m 644 "$src/tunl.nopeion.dev.conf" "$avail"
+  if [[ -f "$old_avail" ]]; then
+    old_backup=$(mktemp)
+    cp -a "$old_avail" "$old_backup"
+  fi
+  install -m 644 "$src/porthop.nopeion.dev.conf" "$avail"
   ln -sfn "$avail" "$enabled"
+  rm -f "$old_enabled" "$old_avail"
   if nginx -t; then
     systemctl reload nginx
     [[ -n "$backup" ]] && rm -f "$backup"
+    [[ -n "$old_backup" ]] && rm -f "$old_backup"
     if [[ -f "$src/certbot-renew.sh" ]]; then
       install -m 755 "$src/certbot-renew.sh" /etc/letsencrypt/renewal-hooks/deploy/tunl-reload-nginx
     fi
     return 0
   fi
-  printf '%s nginx rejected tunl site; restoring previous config\n' "$(date -Is)" >&2
+  printf '%s nginx rejected the porthop site; restoring the previous config\n' "$(date -Is)" >&2
   rm -f "$enabled"
   if [[ -n "$backup" ]]; then
     mv "$backup" "$avail"
     ln -sfn "$avail" "$enabled"
   else
     rm -f "$avail"
+  fi
+  if [[ -n "$old_backup" ]]; then
+    mv "$old_backup" "$old_avail"
+    ln -sfn "$old_avail" "$old_enabled"
   fi
   nginx -t
   return 1
@@ -138,7 +152,7 @@ edge_src() {
 maybe_issue_cert() {
   local src="$1"
   local ini=/var/lib/tunl/cloudflare.ini
-  local cert=/etc/letsencrypt/live/tunl.nopeion.dev/fullchain.pem
+  local cert=/etc/letsencrypt/live/porthop.nopeion.dev/fullchain.pem
   local stamp=/var/lib/tunl/.cert-attempt
   [[ -f "$ini" && ! -f "$cert" && -f "$src/issue-cert.sh" ]] || return 0
   if [[ -f "$stamp" && "$stamp" -nt "$ini" ]]; then

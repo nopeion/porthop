@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# One-shot: grey-cloud DNS for tunl.nopeion.dev + wildcard, then a Let's Encrypt
+# One-shot: grey-cloud DNS for porthop.nopeion.dev + wildcard, then a Let's Encrypt
 # cert. Not part of the minute timer. Requires a Cloudflare token that can edit
 # DNS for nopeion.dev, in /var/lib/tunl/cloudflare.ini:
 #   dns_cloudflare_api_token = <token>
@@ -9,7 +9,7 @@ umask 077
 INI=/var/lib/tunl/cloudflare.ini
 ZONE=nopeion.dev
 ORIGIN=89.144.20.156
-NAMES=('tunl.nopeion.dev' '*.tunl.nopeion.dev')
+NAMES=('porthop.nopeion.dev' '*.porthop.nopeion.dev')
 
 if [[ ! -f "$INI" ]]; then
   printf 'missing %s\n' "$INI" >&2
@@ -64,7 +64,7 @@ fi
 certbot certonly --dns-cloudflare \
   --dns-cloudflare-credentials "$INI" \
   --dns-cloudflare-propagation-seconds 30 \
-  -d tunl.nopeion.dev -d '*.tunl.nopeion.dev' \
+  -d porthop.nopeion.dev -d '*.porthop.nopeion.dev' \
   --non-interactive --agree-tos --email "$email" \
   --keep-until-expiring
 

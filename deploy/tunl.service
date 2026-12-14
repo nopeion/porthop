@@ -1,5 +1,5 @@
 [Unit]
-Description=porthop tunnel server (tunl.nopeion.dev)
+Description=porthop tunnel server (porthop.nopeion.dev)
 After=network-online.target
 Wants=network-online.target
 
@@ -9,7 +9,7 @@ Group=tunl
 WorkingDirectory=/opt/services/apps/tunl/current
 EnvironmentFile=-/opt/services/apps/tunl/revision.env
 EnvironmentFile=-/etc/tunl/admin.env
-ExecStart=/usr/bin/node bin/porthop.js server --domain tunl.nopeion.dev --host 127.0.0.1 --port 8080 --tokens /var/lib/tunl/tokens.json --ask-port 0
+ExecStart=/usr/bin/node bin/porthop.js server --domain porthop.nopeion.dev --host 127.0.0.1 --port 8080 --tokens /var/lib/tunl/tokens.json --ask-port 0
 ExecReload=/bin/kill -HUP $MAINPID
 Restart=always
 RestartSec=3
