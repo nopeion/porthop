@@ -1,12 +1,12 @@
 #!/usr/bin/env bash
 # One-shot: grey-cloud DNS for porthop.nopeion.dev + wildcard, then a Let's Encrypt
 # cert. Not part of the minute timer. Requires a Cloudflare token that can edit
-# DNS for nopeion.dev, in /var/lib/tunl/cloudflare.ini:
+# DNS for nopeion.dev, in /var/lib/porthop/cloudflare.ini:
 #   dns_cloudflare_api_token = <token>
 set -euo pipefail
 umask 077
 
-INI=/var/lib/tunl/cloudflare.ini
+INI=/var/lib/porthop/cloudflare.ini
 ZONE=nopeion.dev
 ORIGIN=89.144.20.156
 NAMES=('porthop.nopeion.dev' '*.porthop.nopeion.dev')

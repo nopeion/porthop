@@ -1,11 +1,11 @@
 [Unit]
-Description=tunl GitHub deployment poll
+Description=porthop deploy from GitHub
 After=network-online.target
 Wants=network-online.target
 
 [Service]
 Type=oneshot
-ExecStart=/bin/bash /opt/services/apps/tunl/deploy.sh
+ExecStart=/bin/bash /opt/services/apps/porthop/deploy.sh
 TimeoutStartSec=300
 Nice=10
 IOSchedulingClass=best-effort

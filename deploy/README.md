@@ -1,56 +1,51 @@
-# Push-to-deploy (Altunhost)
+# The author's instance
 
-These files run the author's instance at `porthop.nopeion.dev`. They are specific
-to that server; for a new server use `install.sh` (see the main README).
+The files in this folder, except `install.sh`, run porthop.nopeion.dev, the
+author's own server. They fit that one machine. To set up your own server,
+use `install.sh` as described in the [main README](../README.md).
 
-The instance was set up before the project was renamed from tunl to porthop.
-Its system names (`tunl` user, `tunl.service`, `deploy-tunl.timer`,
-`/opt/services/apps/tunl`, `/var/lib/tunl`, `/etc/tunl`) are kept, so the
-running server updates without a migration. The server still reads the old
-`TUNL_ADMIN_PASSWORD` and `TUNL_REVISION` names for the same reason. The old
-domain only redirects: `https://<name>.tunl.nopeion.dev/...` answers 301 to
-`https://<name>.porthop.nopeion.dev/...` (browsers follow it; a porthop client
-still configured for the old server needs
-`porthop config set-server porthop.nopeion.dev`).
+## How it deploys
 
-The shared VPS already terminates TLS in nginx (`:443` stream →
-`127.0.0.1:10443`). Do not install Caddy or replace nginx there. Push to
-`main` on `nopeion/porthop`; `deploy-tunl.timer` checks GitHub once a minute,
-builds a release under `/opt/services/apps/tunl/releases/<commit>`, switches
-`current`, and restarts only `tunl.service`. A failed health check restores
-the previous release. The nginx site is added only when
-`/etc/letsencrypt/live/porthop.nopeion.dev/` exists, and only after `nginx -t`.
+`deploy-porthop.timer` runs `deploy.sh` every minute. When `main` has a new
+commit, the script builds a release in
+`/opt/services/apps/porthop/releases/<commit>`, points `current` at it and
+restarts `porthop.service`. If the new release fails its health check, the
+previous one comes back.
+
+The same script keeps the systemd units, the Nginx site and the `porthop`
+command in `/usr/local/bin` up to date. The Nginx site changes only after
+`nginx -t` accepts it.
+
+Nginx terminates TLS. Port 443 is a stream proxy that routes by name to
+`127.0.0.1:10443`, where the site from `porthop.nopeion.dev.conf` listens.
+`tunl.nopeion.dev`, the instance's earlier name, redirects every address to
+the same name under `porthop.nopeion.dev`.
+
+## Commands
 
 ```sh
-systemctl status tunl deploy-tunl.timer
-journalctl -u deploy-tunl -n 80 --no-pager
-curl --fail -H 'Host: localhost' http://127.0.0.1:8080/_health
+systemctl status porthop deploy-porthop.timer
+journalctl -u porthop -n 50 --no-pager
+journalctl -u deploy-porthop -n 50 --no-pager
+sudo porthop keys list
+sudo cat /etc/porthop/admin.env
+curl -fsS -H 'Host: localhost' http://127.0.0.1:8080/_health
 ```
-
-Tokens live in `/var/lib/tunl/tokens.json` (not in git);
-`systemctl reload tunl` reloads that file. Wildcard DNS must be grey-cloud
-(DNS only):
-
-    porthop.nopeion.dev       A    <vps>
-    *.porthop.nopeion.dev     A    <vps>
-
-`issue-cert.sh` creates those records and the Let's Encrypt wildcard
-when `/var/lib/tunl/cloudflare.ini` holds a DNS-edit token. The minute timer
-runs that script once when the file appears, then installs the nginx site
-only after `nginx -t`.
-
-`deploy.sh` initializes a separate owner password for the key panel at
-`https://porthop.nopeion.dev/_admin`. It is stored outside the app checkout in
-`/etc/tunl/admin.env`; retrieve it on the VPS with `sudo cat /etc/tunl/admin.env`
-and keep it private.
 
 ## Files
 
-    deploy.sh                 run by the timer: fetch, build, switch, health check, roll back
-    deploy-tunl.service       oneshot unit that runs deploy.sh
-    deploy-tunl.timer         runs deploy-tunl.service every minute
-    tunl.service              the porthop server unit for this instance
-    porthop.nopeion.dev.conf  nginx site (and the redirect from tunl.nopeion.dev)
-    issue-cert.sh             DNS records and wildcard certificate
-    certbot-renew.sh          reloads nginx after renewal
-    install.sh                fresh VPS installer (not part of this setup)
+| File | Purpose |
+| --- | --- |
+| `deploy.sh` | Fetches, builds, switches releases, checks health, rolls back. |
+| `deploy-porthop.service` | Runs `deploy.sh` once. |
+| `deploy-porthop.timer` | Starts `deploy-porthop.service` every minute. |
+| `porthop.service` | The tunnel server. |
+| `porthop.nopeion.dev.conf` | The Nginx site and the redirect from the old domain. |
+| `issue-cert.sh` | Creates the DNS records and the wildcard certificate, once. |
+| `certbot-renew.sh` | Reloads Nginx after a certificate renewal. |
+| `install.sh` | The public one-command installer. This instance does not use it. |
+
+Secrets stay on the server and out of git: keys in
+`/var/lib/porthop/tokens.json`, the panel password in `/etc/porthop/admin.env`,
+and the Cloudflare token used for renewals in
+`/var/lib/porthop/cloudflare.ini`.
