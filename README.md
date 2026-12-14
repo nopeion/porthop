@@ -1,212 +1,162 @@
-# porthop, a minimal self-hosted ngrok
+# porthop
 
 [![test](https://github.com/nopeion/porthop/actions/workflows/test.yml/badge.svg)](https://github.com/nopeion/porthop/actions/workflows/test.yml)
 [![npm](https://img.shields.io/npm/v/porthop)](https://www.npmjs.com/package/porthop)
 
-One npm package, one dependency (`ws`). A server on your VPS exposes
-`*.tunnel.example.com`; a small client on your laptop forwards public HTTPS
-traffic to a local port. No TypeScript, no build step, Node 20+.
+Share a local app over HTTPS from your own server. porthop is a small,
+self-hosted alternative to ngrok: a server on your VPS, one command on your
+computer, and a single runtime dependency.
 
+```sh
+npx porthop 3000
+# https://myapp.tunnel.example.com  ->  localhost:3000
 ```
-public HTTPS  ─  nginx (TLS)  ─  porthop server 127.0.0.1:8080  ─  ws data sockets  ─  porthop client  ─  localhost
-```
+
+- Stable HTTPS addresses under your own domain
+- WebSockets, uploads and streamed responses
+- Per-tunnel password (`--basic-auth`) and IP allowlist (`--allow-ip`)
+- Tunnels that close on their own (`--ttl 2h`)
+- Folder sharing with `porthop serve`
+- A local inspector with request details, replay and copy as cURL
+- An owner panel for keys
+- A one-command server install with automatic HTTPS
 
 ## Quick start
 
-You need a server running Ubuntu 22.04 or newer or Debian 12 or newer, with
-a public IPv4 address and ports 80/443 open, a domain on Cloudflare, and a
-Cloudflare API token with **Zone:Read** and **DNS:Edit** for that domain's
-zone.
-
-**1. On the server**, one command:
+**On the server.** You need Ubuntu 22.04 or newer (or Debian 12 or newer)
+with a public IPv4 address and ports 80 and 443 open, a domain on Cloudflare,
+and a Cloudflare API token with **Zone:Read** and **DNS:Edit** for that
+domain.
 
 ```sh
 curl -fsSL https://raw.githubusercontent.com/nopeion/porthop/main/deploy/install.sh \
   | sudo bash -s -- --domain tunnel.example.com
 ```
 
-It asks for the Cloudflare token without echoing it, then installs Node.js
-and porthop under `/opt/porthop`, points `tunnel.example.com` and
-`*.tunnel.example.com` at the server, gets a Let's Encrypt wildcard
-certificate, sets up Nginx and systemd, and prints your first auth key.
+The installer asks for the token, points `tunnel.example.com` and
+`*.tunnel.example.com` at the server, gets a wildcard certificate from Let's
+Encrypt, sets up Nginx and systemd, and prints your first key.
 
-**2. On your computer** (Node.js 20+), with the key it printed:
-
-```sh
-npx porthop authtoken <KEY> --server tunnel.example.com
-npx porthop http 3000
-# → https://k3x9fa.tunnel.example.com  forwarding to  localhost:3000
-```
-
-Use `npm install -g porthop` if you prefer a global `porthop` command.
-
-## Client usage
+**On your computer** (Node.js 20 or newer):
 
 ```sh
-porthop http 3000                         # localhost:3000, over IPv4 or IPv6
-porthop http 3000 --subdomain myapp       # https://myapp.tunnel.example.com
-porthop http 192.168.1.20:8080            # another machine on your network
-porthop http https://localhost:8443       # a local HTTPS service
-porthop http 3000 --basic-auth ann:s3cret # visitors must sign in
-porthop config show
+npx porthop authtoken <key> --server tunnel.example.com
+npx porthop 3000
 ```
 
-- `--subdomain <name>` asks for a fixed subdomain (3-32 characters from
-  `a-z`, `0-9` and `-`; not `www`, `api`, `porthop` or `admin`). Without it,
-  the key's stable subdomain is used.
-- `--basic-auth user:password` makes visitors sign in. The server checks the
-  password and removes the `Authorization` header before forwarding, so your
-  app never sees it. `PORTHOP_BASIC_AUTH=user:password` does the same and
-  keeps the password out of the process list.
-- `--host-header rewrite` sends your app `Host: localhost:3000` (or the
-  target's host) instead of the public host name.
-- `https://` targets are reached over TLS without checking their certificate,
-  since local services usually use self-signed ones.
-- `--no-inspect` turns off the inspector at <http://127.0.0.1:4040> (4041
-  and up when 4040 is taken). It shows the last 100 requests with their
-  headers and bodies, and can replay one against your app.
-- The client reconnects on its own with exponential backoff (1s up to 30s),
-  also after a sleep or a network change, and keeps its subdomain. It stops
-  with a clear message when the server rejects its key or a subdomain it can
-  never get.
+porthop prints the public address and copies it to the clipboard. Install it
+with `npm install -g porthop` to drop the `npx`.
 
-Each key has a stable subdomain, so its URL survives restarts. Keys made in
-the panel or with `porthop keys create` can use only that subdomain unless
-they were made with "other subdomains" allowed (`--any-subdomain`); the
-installer's first key is such a key.
+## Usage
+
+```sh
+porthop 3000                          # same as: porthop http 3000
+porthop http 192.168.1.20:8080        # another machine on your network
+porthop http https://localhost:8443   # a local HTTPS service
+porthop serve ./dist                  # share a folder
+porthop config show                   # server and key in use
+```
+
+| Option | Effect |
+| --- | --- |
+| `--subdomain <name>` | Ask for this subdomain. |
+| `--basic-auth <user:password>` | Ask visitors for a password. `PORTHOP_BASIC_AUTH` does the same and keeps it out of the process list. |
+| `--allow-ip <list>` | Accept only these addresses or ranges, for example `203.0.113.7,10.0.0.0/8`. |
+| `--ttl <duration>` | Close the tunnel after `30m`, `2h`, `1d` and so on. |
+| `--host-header rewrite` | Send the target's host as `Host` instead of the public one (`http` only). |
+| `--no-inspect` | Turn off the inspector. |
+| `--no-copy` | Do not copy the address to the clipboard. |
+
+**Inspector.** While a tunnel runs, <http://127.0.0.1:4040> lists the last
+100 requests with their headers and bodies. Replay one against your app or
+copy it as a cURL command. When 4040 is taken, porthop uses the next free
+port.
+
+**Good to know**
+
+- Each key has a stable subdomain, so its address survives restarts.
+- The client reconnects on its own, also after sleep or a network change. It
+  stops with a clear message when the server rejects its key.
+- `https://` targets are reached without checking their certificate, since
+  local services usually have self-signed ones.
+- `porthop serve` never serves hidden files such as `.env` or `.git`, and
+  nothing outside the folder.
 
 ## Running the server
 
-- **Upgrade:** run the same install command again; no options are needed. A
-  release that fails its health check is rolled back.
-- **Keys:** `sudo porthop keys create --name laptop` prints a new key once;
-  `sudo porthop keys list` and `sudo porthop keys revoke <id>` manage them.
-  A new key works at once, and revoking a key closes its tunnels.
-- **Owner panel:** `https://tunnel.example.com/_admin` manages keys in a
-  browser and shows which tunnels are live. Its password is in
-  `/etc/porthop/admin.env` (`sudo cat /etc/porthop/admin.env`).
-- **Status and logs:** `systemctl status porthop`, `journalctl -u porthop`.
-- **Uninstall:** run the install command with `--uninstall` instead of the
-  domain. Keys, the admin password and the certificate stay.
+**Keys**
 
-Installer options (each also reads an environment variable):
+```sh
+sudo porthop keys create --name laptop   # prints the new key once
+sudo porthop keys list
+sudo porthop keys revoke <id>
+```
 
-    --domain <host>     PORTHOP_DOMAIN     base domain; tunnels get <name>.<host>
-    --email <address>   PORTHOP_EMAIL      Let's Encrypt account email (optional)
-    --ip <ipv4>         PORTHOP_PUBLIC_IP  address for the DNS records (detected)
-    --port <port>       PORTHOP_PORT       local port of the server (8080)
-    --package <spec>    PORTHOP_PACKAGE    npm package to install (porthop@latest)
-                        PORTHOP_CLOUDFLARE_API_TOKEN  skips the token prompt
+A new key works at once, and revoking one closes its tunnels. A key can use
+only its own subdomain unless it was created with `--any-subdomain`; the
+installer's first key can use any.
 
-CI runs the installer end to end on Ubuntu 22.04, 24.04 and 26.04 (x64) and
-24.04 (arm64) on every push. Debian 12 and newer are supported but not
-covered by CI.
+**Owner panel.** `https://tunnel.example.com/_admin` manages keys in a
+browser and shows which tunnels are online. The password is in
+`/etc/porthop/admin.env`.
 
-**DNS elsewhere than Cloudflare:** create the A records for `tunnel.example.com`
-and `*.tunnel.example.com` yourself, put a wildcard certificate for both names
-at `/etc/letsencrypt/live/tunnel.example.com/` (`fullchain.pem`,
-`privkey.pem`, for example with your DNS provider's certbot plugin), then run
-the installer. It skips Cloudflare when the certificate is already there.
+**Upgrades and logs.** Run the install command again to upgrade; a release
+that fails its health check is rolled back. Logs: `journalctl -u porthop`.
+`--uninstall` removes porthop and keeps the keys, the admin password and the
+certificate.
 
-**Firewalls:** the installer opens 80/443 in ufw when ufw is active. Cloud
-firewalls and security lists (AWS, Oracle Cloud, ...) are yours to open.
+| Installer option | Environment variable | Default |
+| --- | --- | --- |
+| `--domain <host>` | `PORTHOP_DOMAIN` | asked |
+| `--email <address>` | `PORTHOP_EMAIL` | none |
+| `--ip <ipv4>` | `PORTHOP_PUBLIC_IP` | detected |
+| `--port <port>` | `PORTHOP_PORT` | `8080` |
+| `--package <spec>` | `PORTHOP_PACKAGE` | `porthop@latest` |
+| | `PORTHOP_CLOUDFLARE_API_TOKEN` | asked |
 
-It refuses to replace an existing `porthop` service, an Nginx site for the same
-domain, or an occupied port, and it refuses Nginx setups that already use a
-stream listener on `:443`. Files: `/opt/porthop` (Node.js runtime and
-releases), `/var/lib/porthop/tokens.json` (keys), `/etc/porthop` (admin
-password and installer state).
+The installer refuses to replace an existing porthop service, an Nginx site
+for the same domain or a busy port. CI runs it on Ubuntu 22.04, 24.04 and
+26.04 (x64) and 24.04 (arm64). Debian is supported but not covered by CI.
 
-`Caddyfile` is an alternative for a dedicated host that has no other web
-server. The rest of `deploy/` is the author's push-to-deploy setup for one
-existing server; see [deploy/README.md](deploy/README.md).
+**Without Cloudflare.** Point `tunnel.example.com` and `*.tunnel.example.com`
+at the server, put a wildcard certificate for both names in
+`/etc/letsencrypt/live/tunnel.example.com/`, then run the installer. It skips
+the DNS and certificate steps.
+
+**Firewalls.** The installer opens ports 80 and 443 in ufw when ufw is active.
+Cloud provider firewalls are yours to open.
+
+**Without the installer.** Run `porthop server --domain tunnel.example.com
+--tokens tokens.json --host 127.0.0.1 --port 8080` behind a TLS proxy that has
+a wildcard certificate, such as Nginx or the included `Caddyfile`.
+`porthop.service` is an example systemd unit and `tokens.example.json` shows
+the keys file format. See `porthop --help` for all flags.
 
 ## Troubleshooting
 
-| You see | Meaning |
+| Message | Meaning |
 | --- | --- |
-| `502 Local service is not running` | The client could not connect to your app. Is it running on that port? |
-| `404 Tunnel not found` | No client is connected for that subdomain right now. |
-| `401` in the browser | The tunnel was started with `--basic-auth`. |
-| `rejected this auth key (HTTP 401)` | The key is wrong or was revoked. Get a new one and run `porthop authtoken`. |
-| `answered HTTP 404 ... is it the base domain` | `--server` points at something else, such as a tunnel's own subdomain. |
-| `already served by another running client` | Another `porthop http` with the same key holds that subdomain. |
-| `server unavailable (HTTP 502)`, retrying | The server is restarting or down; the client keeps trying. |
-| Inspector on 4041 instead of 4040 | Another program (or another porthop) uses 4040. |
+| The app is not responding (502) | The tunnel is up, but nothing answered on the local port. |
+| No tunnel here (404) | No client is connected for that address right now. |
+| `rejected this auth key (HTTP 401)` | The key is wrong or was revoked. Run `porthop authtoken` with a valid key. |
+| `answered HTTP 404 ... base domain` | `--server` points at something other than the server's domain. |
+| `already served by another running client` | Another `porthop` with the same key holds that subdomain. |
+| `server unavailable (HTTP 502)` | The server is restarting or down. The client keeps trying. |
 
-## Keys file
+## How it works
 
-`/var/lib/porthop/tokens.json` holds the keys (`tokens.example.json` shows the
-format). An entry may set `subdomain` (its stable default) and
-`allowed_subdomains`; for example `{ "name": "alice", "subdomain": "myapp" }`
-always registers `https://myapp.tunnel.example.com` when the client omits
-`--subdomain`, and reserves that hostname while the client is offline. The
-server reloads the file when it changes.
+The server listens on one port behind the TLS proxy. Requests for the bare
+domain go to the control plane (the home page, `/_admin`, and the WebSocket
+endpoints clients connect to); requests for any subdomain go to that
+subdomain's tunnel.
 
-## Server flags
-
-To run the server yourself instead of through the installer:
-
-    porthop server --domain tunnel.example.com    # required
-      --port 8080        public+control listener (behind the TLS proxy)
-      --host 127.0.0.1   bind address (loopback behind a proxy)
-      --tokens tokens.json   keys file, reloaded on change and on SIGHUP
-      --token <t>        repeatable ad-hoc key
-      --ask-port 8081    127.0.0.1/_ask for Caddy on_demand_tls (0 disables)
-      --scheme http      printed URL scheme override (dev)
-
-`porthop.service` is an example systemd unit for such a setup.
-
-## Local development (no TLS)
-
-```sh
-node bin/porthop.js server --domain localhost:8080 --scheme http --token devtoken
-node bin/porthop.js authtoken devtoken --server localhost:8080
-node bin/porthop.js http 3000 --insecure
-# → http://k3x9fa.localhost:8080
-```
-
-## Architecture (short)
-
-One raw `node:net` listener on :8080 serves both planes. The request head is
-buffered until `\r\n\r\n`, then the `Host` header decides: the bare domain is
-handed to an internal `http.Server` (via `emit('connection')`) running `ws`
-noServer for the `/_control` and `/_data` upgrades; any other host is routed
-to a tunnel. The client authenticates once over `/_control`, then keeps 8 idle
-WebSockets on `/_data` in a per-tunnel pool.
-
-A public connection takes one idle socket (the server asks for a replacement
-with `need_more`) and carries exactly one request into it: the server counts
-the request body (`Content-Length` or chunked), forwards the head with
-`Connection: close`, and drops anything after the request, so a proxy that
-reuses connections cannot mix two visitors in one tunnel. WebSocket upgrades
-become a raw byte stream once the app answers `101`. Heads that could be read
-two ways are refused with 400.
-
-Missing pool socket ⇒ wait 3s ⇒ 503; dead local service ⇒ 502 ("Local
-service is not running"); unknown host ⇒ 404 ("Tunnel not found"); rate limit
-100 new connections/s per tunnel ⇒ 429; at most 5 tunnels per key. The server
-pings every 20s; a control socket that misses two pings deregisters its tunnel,
-and a pooled socket that misses one is replaced. The client reconnects when it
-hears no ping for 45s, and a new session of the same key takes over a
-subdomain whose old session no longer answers.
-
-## Files
-
-    bin/porthop.js       CLI (util.parseArgs)
-    src/server.js        server: net listener, head sniffer, proxy, control plane
-    src/client.js        client: control channel, data pool, bridge, UI
-    src/token-store.js   keys file: load, watch, create, rotate, revoke
-    src/admin.js         owner panel at /_admin
-    src/cloudflare-dns.js  DNS records for the installer
-    src/config.js        ~/.config/porthop/config.json
-    src/inspector.js     http://127.0.0.1:4040
-    src/util.js          shared helpers (ANSI, HTTP framing, pages, tokens)
-    deploy/install.sh    one-command server installer
-    deploy/              also the author's push-to-deploy setup (deploy/README.md)
-    tokens.example.json  keys file format
-    Caddyfile            optional TLS for a dedicated host
-    porthop.service      example systemd unit for a manual setup
+A client keeps one control connection and a pool of idle WebSocket
+connections to the server. Each visitor connection takes one of them and
+carries exactly one request to the local app, so a proxy that reuses
+connections can never mix two visitors in one tunnel. WebSocket upgrades
+become a raw byte stream once the app accepts them. The server pings every
+20 seconds and replaces connections that stop answering; the client
+reconnects when the server goes quiet.
 
 ## Development
 
@@ -215,13 +165,16 @@ npm ci
 npm test
 ```
 
-CI runs the tests on Node 20, 22, 24 and 26 on Linux and Windows, and the
-installer end to end on Ubuntu. See [CONTRIBUTING.md](CONTRIBUTING.md) and
-[CHANGELOG.md](CHANGELOG.md).
+To try a change by hand without TLS:
 
-## Security
+```sh
+node bin/porthop.js server --domain localhost:8080 --scheme http --token devtoken
+node bin/porthop.js authtoken devtoken --server localhost:8080
+node bin/porthop.js 3000 --insecure
+```
 
-Please report vulnerabilities privately; see [SECURITY.md](SECURITY.md).
+See [CONTRIBUTING.md](CONTRIBUTING.md) and [CHANGELOG.md](CHANGELOG.md).
+Report security problems privately as described in [SECURITY.md](SECURITY.md).
 
 ## License
 

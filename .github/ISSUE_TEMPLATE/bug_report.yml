@@ -4,13 +4,15 @@ labels: [bug]
 body:
   - type: markdown
     attributes:
-      value: Security problems go through the private report form instead; see SECURITY.md.
+      value: Report security problems privately instead, as described in SECURITY.md.
   - type: dropdown
     id: area
     attributes:
       label: Where does it happen?
       options:
         - Client (porthop http)
+        - Folder sharing (porthop serve)
+        - Inspector (127.0.0.1:4040)
         - Server (porthop server)
         - Owner panel (/_admin)
         - Installer (deploy/install.sh)
@@ -50,5 +52,5 @@ body:
     id: logs
     attributes:
       label: Logs
-      description: Client or server output. Remove auth tokens and private hostnames first.
+      description: Client or server output. Remove keys and private hostnames first.
       render: text

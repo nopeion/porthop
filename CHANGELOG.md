@@ -4,6 +4,32 @@ Notable changes to porthop. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and versions follow
 [Semantic Versioning](https://semver.org/).
 
+## [1.2.0] - 2026-12-14
+
+### Added
+
+- `porthop 3000` as a short form of `porthop http 3000`.
+- `porthop serve [folder]` shares a folder. Hidden files such as `.env` and
+  `.git` are never served, and nothing outside the folder is reachable.
+- `--allow-ip` accepts visitors only from the given addresses or ranges.
+- `--ttl` closes a tunnel after a set time, such as `2h`.
+- The public address is copied to the clipboard and is clickable in
+  terminals that support links. `--no-copy` turns copying off.
+- The inspector copies any request as a cURL command.
+
+### Changed
+
+- New pages in one light and dark style: a home page on the server's domain
+  instead of version text, clearer error pages that name the address, a
+  redesigned owner panel and inspector, and folder listings for
+  `porthop serve`.
+- Behind a local proxy, the visitor's address now comes from the last
+  `X-Forwarded-For` entry, then `X-Real-IP`. This drives `--allow-ip` and
+  the owner panel's sign-in limits.
+- The server no longer reads the pre-rename `TUNL_ADMIN_PASSWORD` and
+  `TUNL_REVISION` variables. Use `PORTHOP_ADMIN_PASSWORD` and
+  `PORTHOP_REVISION`.
+
 ## [1.1.1] - 2026-12-14
 
 The first npm release of the changes below. Version 1.1.0 was tagged but
@@ -64,5 +90,6 @@ staged on purpose and approved by hand.
 
 First release.
 
+[1.2.0]: https://github.com/nopeion/porthop/releases/tag/v1.2.0
 [1.1.1]: https://github.com/nopeion/porthop/releases/tag/v1.1.1
 [1.0.0]: https://www.npmjs.com/package/porthop/v/1.0.0

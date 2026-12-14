@@ -1,45 +1,47 @@
 # Contributing
 
-Thanks for helping. porthop stays small on purpose: one runtime dependency
-(`ws`), no build step, plain JavaScript on Node.js 20 or newer.
+porthop stays small on purpose: plain JavaScript, no build step, Node.js 20
+or newer, and `ws` as the only runtime dependency. Changes that keep it that
+way are the easiest to accept.
 
-## Development
+## Setup
 
 ```sh
 npm ci
 npm test
 ```
 
-The tests start real servers and clients on free local ports; they take a
-few seconds. To try a change by hand without TLS:
+The tests start real servers and clients on free local ports and take a few
+seconds. To try a change by hand without TLS:
 
 ```sh
 node bin/porthop.js server --domain localhost:8080 --scheme http --token devtoken
 node bin/porthop.js authtoken devtoken --server localhost:8080
-node bin/porthop.js http 3000 --insecure
-# → http://<name>.localhost:8080
+node bin/porthop.js 3000 --insecure
 ```
 
 ## Pull requests
 
-- Keep a change focused, and add a test that fails without it.
-- No new runtime dependencies.
-- For a change users will notice, add a line under `## [Unreleased]` at the
-  top of `CHANGELOG.md`.
+- Keep each pull request to one change, with a test that fails without it.
+- Do not add runtime dependencies.
+- Note user-visible changes under `## [Unreleased]` at the top of
+  `CHANGELOG.md`.
 - `deploy/install.sh` must pass `shellcheck -S warning`. CI also runs it end
-  to end on Ubuntu 22.04, 24.04 and 26.04 (x64) and on 24.04 (arm64).
+  to end on Ubuntu.
 
-Security problems go through [SECURITY.md](SECURITY.md), not public issues.
+Report security problems privately, as described in [SECURITY.md](SECURITY.md).
 
-## Releasing (maintainers)
+## Releases
 
-1. Rename `## [Unreleased]` in `CHANGELOG.md` to the new version and date.
+For maintainers:
+
+1. In `CHANGELOG.md`, rename `## [Unreleased]` to the new version and date.
 2. Run `npm version <x.y.z> --no-git-tag-version` and set `VERSION` in
-   `src/util.js` to the same value (a test checks that they match).
-3. Commit, push, then tag and push the tag: `git tag v<x.y.z> && git push origin v<x.y.z>`.
+   `src/util.js` to match. A test checks that the two agree.
+3. Commit and push, then push a tag: `git tag v<x.y.z> && git push origin v<x.y.z>`.
    The release workflow tests the tag, stages it on npm with provenance and
-   creates the GitHub release from the changelog entry.
-4. Approve the staged version, which asks for your 2FA:
-   `npm stage list porthop`, then `npm stage approve <stage-id>` (or use the
-   Staged Packages tab on npmjs.com). Do it soon: an unapproved stage expires
-   and its version number cannot be used again.
+   creates the GitHub release from the changelog.
+4. Approve the staged version with two-factor authentication:
+   `npm stage list porthop`, then `npm stage approve <id>`, or use the Staged
+   Packages tab on npmjs.com. Unapproved versions expire, and npm never
+   accepts their number again.
