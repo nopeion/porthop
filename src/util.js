@@ -1,8 +1,11 @@
 import crypto from 'node:crypto';
 import net from 'node:net';
 import process from 'node:process';
+import { escapeHtml, pages, rawPageResponse } from './pages.js';
 
-export const VERSION = '1.1.1';
+export { escapeHtml };
+
+export const VERSION = '1.2.0';
 export const RESERVED_SUBDOMAINS = new Set(['www', 'api', 'porthop', 'admin']);
 export const SUBDOMAIN_RE = /^[a-z0-9-]{3,32}$/;
 
@@ -368,6 +371,75 @@ export class BodyFramer {
 }
 
 // ---------------------------------------------------------------------------
+// Visitor addresses and --allow-ip.
+// ---------------------------------------------------------------------------
+export function normalizeAddress(address) {
+  const text = String(address ?? '').trim();
+  return text.startsWith('::ffff:') && net.isIPv4(text.slice(7)) ? text.slice(7) : text;
+}
+
+function isLoopbackAddress(address) {
+  return address === '::1' || address.startsWith('127.');
+}
+
+// The address a request came from. A loopback peer is the local TLS proxy
+// (nginx, Caddy), which reports the visitor in X-Forwarded-For: its last
+// entry is the address the proxy itself saw, so a visitor cannot forge it.
+// X-Real-IP is the fallback. `header(name)` returns a request header.
+export function visitorAddress(peer, header) {
+  const address = normalizeAddress(peer);
+  if (!isLoopbackAddress(address)) return address;
+  const forwarded = header('x-forwarded-for');
+  if (typeof forwarded === 'string' && forwarded.trim()) {
+    const last = normalizeAddress(forwarded.split(',').at(-1));
+    if (net.isIP(last)) return last;
+  }
+  const real = normalizeAddress(header('x-real-ip') ?? '');
+  return net.isIP(real) ? real : address;
+}
+
+// "203.0.113.7,10.0.0.0/8,2001:db8::/32" (or an array of the same) as a
+// checker for visitor addresses.
+export function parseAllowList(input) {
+  const entries = (Array.isArray(input) ? input : String(input ?? '').split(','))
+    .map((entry) => String(entry).trim())
+    .filter(Boolean);
+  if (entries.length === 0 || entries.length > 64) {
+    throw new TypeError('--allow-ip needs 1 to 64 addresses or ranges, separated by commas');
+  }
+  const list = new net.BlockList();
+  for (const entry of entries) {
+    const [address, bits, extra] = entry.split('/');
+    const family = net.isIPv4(address) ? 'ipv4' : net.isIPv6(address) ? 'ipv6' : null;
+    const max = family === 'ipv4' ? 32 : 128;
+    if (!family || extra !== undefined || (bits !== undefined && (!/^\d{1,3}$/.test(bits) || Number(bits) > max))) {
+      throw new TypeError(`--allow-ip: "${entry}" is not an IP address or range`);
+    }
+    if (bits === undefined) list.addAddress(address, family);
+    else list.addSubnet(address, Number(bits), family);
+  }
+  return {
+    entries,
+    allows(address) {
+      const value = normalizeAddress(address);
+      const family = net.isIPv4(value) ? 'ipv4' : net.isIPv6(value) ? 'ipv6' : null;
+      return family !== null && list.check(value, family);
+    },
+  };
+}
+
+// "90s", "30m", "2h", "1h30m", "1d": a tunnel's --ttl in milliseconds.
+export function parseDuration(text) {
+  const value = String(text ?? '').trim().toLowerCase();
+  const m = /^(?:(\d+)d)?(?:(\d+)h)?(?:(\d+)m)?(?:(\d+)s)?$/.exec(value);
+  if (!value || !m) throw new TypeError(`--ttl: "${text}" is not a duration such as 30m, 2h or 1h30m`);
+  const [, d = 0, h = 0, min = 0, s = 0] = m;
+  const ms = (((Number(d) * 24 + Number(h)) * 60 + Number(min)) * 60 + Number(s)) * 1000;
+  if (ms < 10_000 || ms > 30 * 24 * 3_600_000) throw new TypeError('--ttl must be between 10s and 30d');
+  return ms;
+}
+
+// ---------------------------------------------------------------------------
 // Basic auth for a tunnel (`porthop http 3000 --basic-auth user:pass`). The
 // server keeps only a hash of the credentials.
 // ---------------------------------------------------------------------------
@@ -427,58 +499,21 @@ export function rewriteHostHeader(chunk, hostValue) {
 // ---------------------------------------------------------------------------
 // Responses written straight onto raw sockets (public side has no http.Server).
 // ---------------------------------------------------------------------------
-export function htmlResponse(status, reason, title, bodyHtml, extraHeaders = []) {
-  const page = [
-    '<!doctype html>',
-    '<html>',
-    '<head>',
-    '<meta charset="utf-8">',
-    `<title>${escapeHtml(title)}</title>`,
-    '<style>',
-    'body{font-family:ui-sans-serif,system-ui,-apple-system,"Segoe UI",Roboto,sans-serif;margin:12vh auto;max-width:620px;padding:0 24px;color:#1c1e21;line-height:1.5}',
-    'h1{font-size:22px;margin:0 0 12px;font-weight:600}',
-    'p{margin:0 0 10px;color:#4b5563}',
-    'hr{border:0;border-top:1px solid #e5e7eb;margin:28px 0 12px}',
-    'small{color:#9ca3af;font-size:12px}',
-    '</style>',
-    '</head>',
-    '<body>',
-    `<h1>${status} ${escapeHtml(reason)}</h1>`,
-    `<p>${bodyHtml}</p>`,
-    '<hr>',
-    '<small>porthop</small>',
-    '</body>',
-    '</html>',
-  ].join('\n');
-  const head = [
-    `HTTP/1.1 ${status} ${reason}`,
-    'Content-Type: text/html; charset=utf-8',
-    `Content-Length: ${Buffer.byteLength(page)}`,
-    ...extraHeaders,
-    'Connection: close',
-    '\r\n',
-  ].join('\r\n');
-  return Buffer.concat([Buffer.from(head), Buffer.from(page)]);
-}
-
-const ERROR_PAGES = {
-  badRequest: () => htmlResponse(400, 'Bad Request', 'Bad request', 'porthop could not parse this request.'),
-  authRequired: () => htmlResponse(
-    401,
-    'Unauthorized',
-    'Authentication required',
-    'This tunnel is protected with a user name and password.',
-    ['WWW-Authenticate: Basic realm="porthop", charset="UTF-8"'],
-  ),
-  tooLarge: () => htmlResponse(431, 'Request Header Fields Too Large', 'Request too large', 'The request head exceeded the 32&nbsp;KiB limit.'),
-  timeout: () => htmlResponse(408, 'Request Timeout', 'Request timeout', 'No complete request arrived in time.'),
-  tooMany: () => htmlResponse(429, 'Too Many Requests', 'Rate limited', 'This tunnel is over its rate limit (100 new connections/second). Retry shortly.'),
-  unavailable: () => htmlResponse(503, 'Service Unavailable', 'No tunnel connection available', 'No idle tunnel connection was available. Please retry.'),
-  notFound: () => htmlResponse(404, 'Not Found', 'Tunnel not found', 'No tunnel is registered for this host.'),
-  badGateway: () => htmlResponse(502, 'Bad Gateway', 'Local service is not running', 'The service behind this tunnel did not accept the forwarded connection.'),
-  sessionEnded: () => htmlResponse(502, 'Bad Gateway', 'Tunnel closed', 'The tunnel session ended while your request was being handled.'),
+export const errors = {
+  badRequest: () => rawPageResponse(400, 'Bad Request', pages.badRequest()),
+  authRequired: () => rawPageResponse(401, 'Unauthorized', pages.authRequired(), [
+    'WWW-Authenticate: Basic realm="porthop", charset="UTF-8"',
+  ]),
+  forbidden: () => rawPageResponse(403, 'Forbidden', pages.forbidden()),
+  notFound: (host) => rawPageResponse(404, 'Not Found', pages.notFound(host)),
+  timeout: () => rawPageResponse(408, 'Request Timeout', pages.timeout()),
+  tooMany: () => rawPageResponse(429, 'Too Many Requests', pages.tooMany()),
+  tooLarge: () => rawPageResponse(431, 'Request Header Fields Too Large', pages.tooLarge()),
+  badGateway: () => rawPageResponse(502, 'Bad Gateway', pages.badGateway()),
+  sessionEnded: () => rawPageResponse(502, 'Bad Gateway', pages.sessionEnded()),
+  unavailable: () => rawPageResponse(503, 'Service Unavailable', pages.unavailable()),
 };
-export const errors = ERROR_PAGES;
+
 
 // ---------------------------------------------------------------------------
 // Subdomains, tokens, misc.
@@ -529,15 +564,6 @@ export function tokensMatch(a, b) {
   return crypto.timingSafeEqual(sameLength ? presented : secret, secret) && sameLength;
 }
 
-export function escapeHtml(s) {
-  return String(s).replace(/[&<>"']/g, (ch) => ({
-    '&': '&amp;',
-    '<': '&lt;',
-    '>': '&gt;',
-    '"': '&quot;',
-    "'": '&#39;',
-  }[ch]));
-}
 
 // ---------------------------------------------------------------------------
 // Destroy helpers: loud sockets must never take the process down.

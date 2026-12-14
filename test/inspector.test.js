@@ -133,3 +133,36 @@ test('large or upgraded exchanges explain why they cannot be replayed', async (t
   const answer = await call(inspector, `/api/requests/${big.id}/replay`, { method: 'POST', headers: { 'X-Porthop-Inspector': '1' } });
   assert.equal(answer.status, 409);
 });
+
+test('Copy as cURL rebuilds the request against the public address', async (t) => {
+  const inspector = await started(t, { origin: () => 'https://app.example.test' });
+  const exchange = inspector.record();
+  exchange.request(Buffer.from([
+    'PUT /items/7?x=1 HTTP/1.1',
+    'Host: app.example.test',
+    'Content-Type: application/json',
+    "X-Note: it's",
+    'Accept-Encoding: gzip, br',
+    'X-Forwarded-For: 203.0.113.5',
+    'Content-Length: 13',
+    'Connection: close',
+    '',
+    '{"done":true}',
+  ].join('\r\n')));
+  const details = JSON.parse((await call(inspector, `/api/requests/${exchange.id}`)).body);
+  assert.equal(details.curl.command, [
+    "curl -X PUT 'https://app.example.test/items/7?x=1'",
+    '--compressed',
+    "-H 'Content-Type: application/json'",
+    "-H 'X-Note: it'\\''s'",
+    "--data-binary '{\"done\":true}'",
+  ].join(' \\\n  '));
+  assert.equal(details.curl.note, null);
+
+  const upload = inspector.record();
+  upload.request(Buffer.concat([
+    Buffer.from('POST /upload HTTP/1.1\r\nHost: app.example.test\r\nContent-Type: image/png\r\nContent-Length: 4\r\n\r\n'),
+    Buffer.from([0x89, 0x50, 0x4e, 0x47]),
+  ]));
+  assert.match(upload.details('https://app.example.test').curl.note, /binary body is left out/);
+});

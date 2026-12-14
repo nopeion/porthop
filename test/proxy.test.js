@@ -211,3 +211,52 @@ test('error replies say whether retrying can help', async (t) => {
   const busy = await register(port, OTHER, { subdomain: 'shared-name' });
   assert.deepEqual([busy.reply.code, busy.reply.retry], ['in_use', true]);
 });
+
+test('--allow-ip admits listed visitors only, judged by the address the local proxy reports', async (t) => {
+  const ctx = await startServer(t, { tokens: keys });
+  const bad = await register(ctx.port, OTHER, { allowIps: ['not-an-ip'] });
+  assert.deepEqual([bad.reply.code, bad.reply.retry], ['invalid_allow_ip', false]);
+
+  const control = await register(ctx.port, TOKEN, { allowIps: ['198.51.100.0/24'] });
+  t.after(() => control.ws.terminate());
+  assert.equal(control.reply.type, 'registered');
+  assert.ok(control.reply.features.includes('allow-ip'));
+
+  const ask = (forwardedFor) => {
+    const v = visitor(ctx.port);
+    v.write(`GET /x HTTP/1.1\r\nHost: framing.proxy.test\r\nX-Forwarded-For: ${forwardedFor}\r\n\r\n`);
+    return v;
+  };
+  const denied = (await ask('203.0.113.9').ended).toString('latin1');
+  assert.match(denied, /^HTTP\/1\.1 403 /);
+  assert.match(denied, /Access restricted/);
+  // Only the last entry counts: a visitor cannot prepend an allowed address.
+  assert.match((await ask('198.51.100.7, 203.0.113.9').ended).toString('latin1'), /^HTTP\/1\.1 403 /);
+
+  const data = await openDataSocket(ctx.port, TOKEN, 'framing');
+  const v = ask('203.0.113.9, 198.51.100.7');
+  await waitFor(() => data.received().includes('\r\n\r\n'), 'the allowed request');
+  data.send(response('welcome'));
+  data.close();
+  assert.ok((await v.ended).toString('latin1').endsWith('welcome'));
+});
+
+test('the bare domain shows a landing page, and unknown addresses get readable 404 pages', async (t) => {
+  const { port } = await tunnel(t);
+  const page = async (host, path = '/') => {
+    const v = visitor(port);
+    v.write(`GET ${path} HTTP/1.1\r\nHost: ${host}\r\n\r\n`);
+    return (await v.ended).toString('utf8');
+  };
+  const landing = await page('proxy.test');
+  assert.match(landing, /^HTTP\/1\.1 200 /);
+  assert.match(landing, /Public HTTPS addresses/);
+  assert.doesNotMatch(landing, /porthop server v/, 'no version or commit on the home page');
+  assert.match(await page('proxy.test', '/nothing-here'), /^HTTP\/1\.1 404 [\s\S]*Page not found/);
+  assert.match(await page('proxy.test', '/_health'), /porthop server v/);
+
+  const missing = await page('<b>x</b>.proxy.test', '/asdads');
+  assert.match(missing, /^HTTP\/1\.1 404 [\s\S]*No tunnel here/);
+  assert.match(missing, /&lt;b&gt;x&lt;\/b&gt;\.proxy\.test/, 'the host is escaped');
+  assert.match(missing, /Content-Security-Policy: default-src 'none'/);
+});

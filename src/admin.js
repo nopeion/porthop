@@ -1,5 +1,6 @@
 import crypto from 'node:crypto';
-import { isValidSubdomain, randomSubdomain, stripHostPort, tokensMatch } from './util.js';
+import { isValidSubdomain, randomSubdomain, stripHostPort, tokensMatch, visitorAddress } from './util.js';
+import { BASE_CSS } from './pages.js';
 
 const PREFIX = '/_admin';
 const SESSION_TTL_MS = 8 * 60 * 60 * 1000;
@@ -9,20 +10,9 @@ const TRACKED_ADDRESSES_MAX = 10_000;
 
 // Behind the installer's nginx every request comes from 127.0.0.1, so a
 // per-address limit keyed on the socket would lock the owner out together
-// with whoever is guessing. A loopback peer is the local TLS proxy; trust the
-// address it reports.
+// with whoever is guessing. Count the address the local proxy reports.
 export function clientAddress(req) {
-  const peer = req.socket?.remoteAddress ?? 'unknown';
-  if (!isLoopback(peer)) return peer;
-  const real = req.headers['x-real-ip'];
-  if (typeof real === 'string' && real.trim()) return real.trim();
-  const forwarded = req.headers['x-forwarded-for'];
-  if (typeof forwarded === 'string' && forwarded.trim()) return forwarded.split(',').at(-1).trim();
-  return peer;
-}
-
-function isLoopback(address) {
-  return address === '::1' || address.startsWith('127.') || address.startsWith('::ffff:127.');
+  return visitorAddress(req.socket?.remoteAddress ?? 'unknown', (name) => req.headers[name]);
 }
 
 export class AdminPanel {
@@ -78,6 +68,7 @@ export class AdminPanel {
             url: this.urlFor(tunnel.subdomain),
             since: new Date(tunnel.createdAt).toISOString(),
             basicAuth: Boolean(tunnel.basicAuthHash),
+            allowIp: Boolean(tunnel.allowList),
           })),
         };
       });
@@ -294,41 +285,105 @@ const PANEL_HTML = `<!doctype html>
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>porthop · control</title>
+<meta name="robots" content="noindex">
+<title>Keys · porthop</title>
 <link rel="stylesheet" href="${PREFIX}/app.css">
 <script src="${PREFIX}/app.js" defer></script>
 </head>
 <body>
-<main class="shell">
-  <header class="topbar"><div class="brand"><span class="brand-dot"></span><div><h1>porthop</h1><p>Control your routes</p></div></div><button id="logout" class="quiet" hidden>Sign out</button></header>
+<header class="bar">
+  <span class="mark">porthop</span>
+  <span id="host" class="host muted"></span>
+  <button id="logout" class="quiet small" hidden>Sign out</button>
+</header>
+<main class="wrap">
   <p id="notice" class="notice" role="status"></p>
-  <section id="login-panel" class="login-panel">
-    <h2>Owner sign in</h2>
-    <p class="intro">This console manages tunnel keys on this server.</p>
-    <form id="login-form"><label>Admin password<input id="password" type="password" autocomplete="current-password" required></label><button>Sign in</button></form>
+
+  <section id="login-panel" class="login" hidden>
+    <h1>Sign in</h1>
+    <p class="muted">Manage the keys of this porthop server.</p>
+    <form id="login-form">
+      <label for="password">Password</label>
+      <input id="password" type="password" autocomplete="current-password" required>
+      <button>Sign in</button>
+    </form>
   </section>
+
   <section id="keys-panel" hidden>
-    <div class="page-heading"><div><h2>Routes</h2><p>Each key keeps its address, including while offline.</p></div><button id="refresh" class="quiet">Refresh</button></div>
-    <section class="create-section">
-      <h3>New access key</h3>
-      <form id="create-form" class="create-form"><label>Label<input id="key-name" maxlength="80" required placeholder="Development laptop"></label><label>Stable subdomain<input id="key-subdomain" maxlength="32" pattern="(?:[a-z0-9]|-){3,32}" placeholder="Generated if empty"></label><button>Create key</button><label class="check"><input id="key-any" type="checkbox"> Also allow other free subdomains (<code>--subdomain</code>)</label></form>
-      <p class="hint">The secret appears once. Save it before leaving this page.</p>
-      <pre id="issued-key" hidden></pre>
-    </section>
-    <section class="key-section"><div id="key-list"></div></section>
+    <div class="heading">
+      <div>
+        <h1>Keys</h1>
+        <p class="muted">Each key has its own address and can run up to 5 tunnels at once.</p>
+      </div>
+      <button id="refresh" class="quiet small">Refresh</button>
+    </div>
+
+    <form id="create-form" class="create">
+      <input id="key-name" maxlength="80" required placeholder="Name, for example laptop" aria-label="Name">
+      <input id="key-subdomain" maxlength="32" pattern="[a-z0-9\\-]{3,32}" placeholder="Subdomain (optional)" aria-label="Subdomain">
+      <button>Create key</button>
+      <label class="check"><input id="key-any" type="checkbox"> Also allow other subdomains with <code>--subdomain</code></label>
+    </form>
+
+    <div id="issued" class="issued" hidden>
+      <p>Copy this key now. It is shown only once.</p>
+      <pre id="issued-text"></pre>
+      <div class="row">
+        <button id="copy-key" class="quiet small">Copy key</button>
+        <button id="copy-command" class="quiet small">Copy setup command</button>
+      </div>
+    </div>
+
+    <ul id="key-list" class="keys"></ul>
   </section>
 </main>
 </body>
 </html>`;
 
-const PANEL_CSS = `:root{color-scheme:light;font-family:system-ui,-apple-system,"Segoe UI",sans-serif;background:#eef2ef;color:#162630}*{box-sizing:border-box}body{margin:0;min-height:100vh;background:#eef2ef}button,input{font:inherit}button{border:1px solid #1d5f70;border-radius:5px;background:#1d5f70;color:#fff;padding:10px 15px;font-weight:650;cursor:pointer}button:hover{background:#174d5b}button:focus-visible,input:focus-visible{outline:3px solid #d89b43;outline-offset:2px}button.quiet{background:transparent;color:#244d5a;border-color:#aabbb8}button.quiet:hover{background:#e2ebe7}button.danger{background:transparent;color:#9b453b;border-color:#d8a29b}.shell{width:min(960px,calc(100% - 40px));margin:0 auto;padding:38px 0 64px}.topbar{display:flex;align-items:center;justify-content:space-between;padding-bottom:20px;border-bottom:1px solid #cbd5d2}.brand{display:flex;align-items:center;gap:12px}.brand-dot{width:12px;height:12px;border-radius:50%;background:#d28b36;box-shadow:0 0 0 5px #f7e8d1}.brand h1{font-size:28px;line-height:1;margin:0;letter-spacing:-.045em}.brand p,.intro,.page-heading p,.hint{color:#596c73;font-size:13px}.brand p{margin:5px 0 0}.notice{min-height:20px;margin:16px 0;color:#9b453b;font-size:13px}.login-panel{width:min(440px,100%);margin:76px auto 0;padding:28px 30px;background:#fff;border:1px solid #cbd5d2;border-top:3px solid #1d5f70;border-radius:7px}h2{font-size:20px;letter-spacing:-.02em;margin:0 0 8px}.intro{margin:0 0 24px;line-height:1.5}form label{display:grid;gap:8px;color:#334950;font-size:13px}input{border:1px solid #b9c7c4;background:#fbfcfb;color:#162630;border-radius:5px;padding:11px 12px;min-width:0}#login-form{display:grid;gap:16px}#login-form button{justify-self:start}.page-heading{display:flex;align-items:end;justify-content:space-between;margin:34px 0 24px}.page-heading p{margin:7px 0 0;line-height:1.5}.create-section{padding:20px 0 24px;border-top:2px solid #1d5f70;border-bottom:1px solid #cbd5d2}.create-section h3{font-size:15px;margin:0 0 16px}.create-form{display:grid;grid-template-columns:1fr 1fr auto;gap:12px;align-items:end}.hint{margin:12px 0 0;font-size:12px}.key-section{margin-top:8px}.key{display:grid;grid-template-columns:minmax(0,1fr) auto auto;align-items:center;gap:18px;padding:17px 0;border-bottom:1px solid #cbd5d2}.key-name{font-size:14px;font-weight:650}.key-url{display:block;margin-top:5px;color:#1d5f70;font:13px ui-monospace,SFMono-Regular,Consolas,monospace;text-decoration:none;overflow-wrap:anywhere}.key-status{font-size:12px;white-space:nowrap}.key-status:before{content:"";display:inline-block;width:7px;height:7px;border-radius:50%;margin-right:7px;background:#8b9696}.key-status.online:before{background:#3b8064}.key-actions{display:flex;gap:8px}.key-actions button{font-size:12px;padding:8px 11px}.empty{color:#596c73;font-size:14px;padding:18px 0}.create-form .check{grid-column:1/-1;display:flex;align-items:center;gap:8px;font-size:13px}.check input{width:16px;height:16px}code{font:12px ui-monospace,SFMono-Regular,Consolas,monospace}.badge{display:inline-block;margin-left:8px;padding:1px 7px;border:1px solid #aabbb8;border-radius:10px;color:#4b6168;font-size:11px;font-weight:500;vertical-align:1px}.live{list-style:none;margin:8px 0 0;padding:0}.live li{font:12px ui-monospace,SFMono-Regular,Consolas,monospace;color:#3b8064;margin-top:3px;overflow-wrap:anywhere}.live a{color:inherit}@media(max-width:640px){.shell{width:calc(100% - 28px);padding-top:22px}.login-panel{margin-top:42px;padding:23px}.create-form{grid-template-columns:1fr}.key{grid-template-columns:1fr;gap:10px}.key-actions{justify-content:flex-start}}`;
+const PANEL_CSS = `${BASE_CSS}
+.bar{display:flex;align-items:center;gap:14px;max-width:880px;margin:0 auto;padding:22px 24px}
+.host{font:13px var(--mono)}
+#logout{margin-left:auto}
+.small{padding:5px 11px;font-size:13px}
+.wrap{max-width:880px;margin:0 auto;padding:4px 24px 80px}
+.notice{min-height:22px;margin:0 0 8px;font-size:14px;color:var(--muted)}
+.notice.error{color:var(--bad)}
+.login{max-width:360px;margin:10vh auto 0}
+.login form{display:grid;gap:8px;margin-top:28px}
+.login label{font-size:13px;color:var(--muted)}
+.login button{justify-self:start;margin-top:8px}
+.heading{display:flex;align-items:flex-end;justify-content:space-between;gap:16px;margin:20px 0 20px}
+.create{display:grid;grid-template-columns:1fr 1fr auto;gap:10px;padding:16px;border:1px solid var(--line);border-radius:10px}
+.check{grid-column:1/-1;display:flex;align-items:center;gap:8px;font-size:13px;color:var(--muted)}
+.check input{width:15px;height:15px;margin:0}
+.issued{margin-top:12px;padding:16px;border:1px solid var(--line);border-radius:10px;background:var(--soft)}
+.issued p{font-size:14px}
+.issued pre{margin:10px 0 12px;white-space:pre-wrap;overflow-wrap:anywhere;line-height:1.6}
+.row{display:flex;gap:8px;flex-wrap:wrap}
+.keys{list-style:none;margin:28px 0 0;padding:0;border-top:1px solid var(--line)}
+.key{display:grid;grid-template-columns:minmax(0,1fr) auto;gap:16px;align-items:start;padding:16px 0;border-bottom:1px solid var(--line)}
+.name{font-weight:600;display:flex;align-items:center;gap:8px;flex-wrap:wrap}
+.tag{font:500 11px var(--sans);color:var(--muted);border:1px solid var(--line);border-radius:999px;padding:1px 8px}
+.url{display:inline-block;margin-top:3px;font:13px var(--mono);overflow-wrap:anywhere;text-decoration:none}
+.url:hover{text-decoration:underline}
+.state{display:flex;align-items:center;gap:7px;margin-top:8px;font-size:13px;color:var(--muted)}
+.state::before{content:"";width:7px;height:7px;border-radius:50%;background:var(--line)}
+.state.online{color:var(--fg)}
+.state.online::before{background:var(--ok)}
+.live{list-style:none;margin:6px 0 0;padding:0;font:13px var(--mono);color:var(--muted)}
+.live li{margin-top:2px;overflow-wrap:anywhere}
+.actions{display:flex;gap:8px}
+.empty{padding:18px 0;color:var(--muted)}
+@media(max-width:640px){.create{grid-template-columns:1fr}.key{grid-template-columns:1fr}}`;
 
 const PANEL_JS = `'use strict';
 const $ = (id) => document.getElementById(id);
 let csrfToken = '';
+let issued = { token: '', command: '' };
 
-function notice(text) {
+function notice(text, isError) {
   $('notice').textContent = text || '';
+  $('notice').className = isError ? 'notice error' : 'notice';
 }
 
 async function call(path, method = 'GET', body) {
@@ -358,84 +413,95 @@ function el(tag, className, text) {
   return node;
 }
 
-function showPanel() {
-  $('login-panel').hidden = true;
-  $('keys-panel').hidden = false;
-  $('logout').hidden = false;
-}
-
-function showLogin() {
-  $('login-panel').hidden = false;
-  $('keys-panel').hidden = true;
-  $('logout').hidden = true;
-  hideIssued();
+function show(view) {
+  $('login-panel').hidden = view !== 'login';
+  $('keys-panel').hidden = view !== 'keys';
+  $('logout').hidden = view !== 'keys';
+  if (view === 'login') hideIssued();
 }
 
 function hideIssued() {
-  $('issued-key').textContent = '';
-  $('issued-key').hidden = true;
+  issued = { token: '', command: '' };
+  $('issued').hidden = true;
+  $('issued-text').textContent = '';
 }
 
 function reveal(token, url) {
-  const output = $('issued-key');
-  output.textContent = 'Auth key (shown once): ' + token + '\\nStable URL: ' + (url || 'a random subdomain');
-  output.hidden = false;
+  issued = { token, command: 'npx porthop authtoken ' + token + ' --server ' + location.host };
+  $('issued-text').textContent = token + '\\n\\n' + issued.command + (url ? '\\n\\nAddress: ' + url : '');
+  $('issued').hidden = false;
+}
+
+async function copy(text, button) {
+  try {
+    await navigator.clipboard.writeText(text);
+    const label = button.textContent;
+    button.textContent = 'Copied';
+    setTimeout(() => { button.textContent = label; }, 1500);
+  } catch {
+    notice('Copy failed. Select the text and copy it by hand.', true);
+  }
 }
 
 function keyRow(key) {
-  const row = el('div', 'key');
+  const row = el('li', 'key');
   const info = el('div');
-  const label = el('div', 'key-name', key.name);
-  if (key.anySubdomain) label.append(el('span', 'badge', 'any subdomain'));
-  info.append(label);
+  const name = el('div', 'name', key.name);
+  if (key.anySubdomain) name.append(el('span', 'tag', 'any subdomain'));
+  info.append(name);
   if (key.url) {
-    const link = el('a', 'key-url', key.url);
+    const link = el('a', 'url', key.url.replace(/^https?:\\/\\//, ''));
     link.href = key.url;
+    link.target = '_blank';
+    link.rel = 'noreferrer';
     info.append(link);
   }
   const tunnels = key.tunnels || [];
   const stable = tunnels.find((tunnel) => tunnel.url === key.url);
+  const notes = [];
+  if (stable && stable.basicAuth) notes.push('password');
+  if (stable && stable.allowIp) notes.push('IP allowlist');
+  info.append(el('span', 'state' + (key.active ? ' online' : ''), (key.active ? 'Online' : 'Offline') + (notes.length ? ' · ' + notes.join(', ') : '')));
   const others = tunnels.filter((tunnel) => tunnel !== stable);
-  let status = key.active ? 'Online' : 'Offline';
-  if (stable && stable.basicAuth) status += ' · basic auth';
-  info.append(el('span', 'key-status ' + (key.active ? 'online' : 'offline'), status));
   if (others.length > 0) {
     const live = el('ul', 'live');
     for (const tunnel of others) {
       const item = el('li');
-      const link = el('a', '', tunnel.url);
+      const link = el('a', '', tunnel.url.replace(/^https?:\\/\\//, ''));
       link.href = tunnel.url;
+      link.target = '_blank';
+      link.rel = 'noreferrer';
       item.append(link);
-      if (tunnel.basicAuth) item.append(' (basic auth)');
-      item.title = 'online since ' + new Date(tunnel.since).toLocaleString();
+      item.title = 'Online since ' + new Date(tunnel.since).toLocaleString();
       live.append(item);
     }
     info.append(live);
   }
 
-  const actions = el('div', 'key-actions');
-  const rotate = el('button', 'quiet', 'Rotate');
+  const actions = el('div', 'actions');
+  const rotate = el('button', 'quiet small', 'Rotate');
+  rotate.title = 'Replace the secret and keep the address';
   rotate.addEventListener('click', async () => {
-    if (!confirm('Rotate this key? The old key will disconnect.')) return;
+    if (!confirm('Rotate "' + key.name + '"? Its current secret stops working and its tunnels disconnect.')) return;
     try {
       const result = await call('/_admin/api/keys/' + encodeURIComponent(key.id) + '/rotate', 'POST', {});
       reveal(result.token, result.key.url);
       await loadKeys();
-      notice('Key rotated. Save the new secret now.');
+      notice('Key rotated.');
     } catch (error) {
-      notice(error.message);
+      notice(error.message, true);
     }
   });
-  const revoke = el('button', 'danger', 'Revoke');
+  const revoke = el('button', 'danger small', 'Revoke');
   revoke.addEventListener('click', async () => {
-    if (!confirm('Revoke this key and release its URL?')) return;
+    if (!confirm('Revoke "' + key.name + '"? Its tunnels close and its address is released.')) return;
     try {
       await call('/_admin/api/keys/' + encodeURIComponent(key.id), 'DELETE');
       hideIssued();
       await loadKeys();
       notice('Key revoked.');
     } catch (error) {
-      notice(error.message);
+      notice(error.message, true);
     }
   });
   actions.append(rotate, revoke);
@@ -448,11 +514,13 @@ async function loadKeys() {
   const list = $('key-list');
   list.replaceChildren();
   if (result.keys.length === 0) {
-    list.append(el('p', 'empty', 'No keys yet.'));
+    list.append(el('li', 'empty', 'No keys yet. Create one above.'));
     return;
   }
   for (const key of result.keys) list.append(keyRow(key));
 }
+
+$('host').textContent = location.host;
 
 $('login-form').addEventListener('submit', async (event) => {
   event.preventDefault();
@@ -468,10 +536,10 @@ $('login-form').addEventListener('submit', async (event) => {
     if (!response.ok) throw new Error(result.error || 'Sign-in failed');
     csrfToken = result.csrfToken;
     $('password').value = '';
-    showPanel();
+    show('keys');
     await loadKeys();
   } catch (error) {
-    notice(error.message);
+    notice(error.message, true);
   }
 });
 
@@ -488,20 +556,22 @@ $('create-form').addEventListener('submit', async (event) => {
     reveal(result.token, result.key.url);
     $('create-form').reset();
     await loadKeys();
-    notice('Key created. Save the secret now.');
+    notice('Key created.');
   } catch (error) {
-    notice(error.message);
+    notice(error.message, true);
   }
 });
 
-$('refresh').addEventListener('click', () => loadKeys().catch((error) => notice(error.message)));
+$('copy-key').addEventListener('click', (event) => copy(issued.token, event.currentTarget));
+$('copy-command').addEventListener('click', (event) => copy(issued.command, event.currentTarget));
+$('refresh').addEventListener('click', () => loadKeys().then(() => notice('')).catch((error) => notice(error.message, true)));
 
 $('logout').addEventListener('click', async () => {
   try {
     await call('/_admin/api/logout', 'POST', {});
   } catch {}
   csrfToken = '';
-  showLogin();
+  show('login');
   notice('Signed out.');
 });
 
@@ -509,14 +579,14 @@ $('logout').addEventListener('click', async () => {
   try {
     const session = await call('/_admin/api/session');
     if (!session.authenticated) {
-      showLogin();
+      show('login');
       return;
     }
     csrfToken = session.csrfToken;
-    showPanel();
+    show('keys');
     await loadKeys();
   } catch {
-    showLogin();
+    show('login');
   }
 })();
 `;

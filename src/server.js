@@ -30,6 +30,8 @@ import {
   validateBasicAuth,
   hashSecret,
   basicAuthMatches,
+  parseAllowList,
+  visitorAddress,
   randomSubdomain,
   tokensMatch,
   errors,
@@ -42,6 +44,7 @@ import {
 import { createRequire } from 'node:module';
 import { TokenStore } from './token-store.js';
 import { AdminPanel } from './admin.js';
+import { PAGE_HEADERS, landingPage, pages } from './pages.js';
 const require = createRequire(import.meta.url);
 
 const { WebSocketServer, WebSocket, createWebSocketStream } = require('ws');
@@ -60,7 +63,7 @@ const UPGRADE_HOLD_MAX = 64 * 1024; // visitor bytes held until an upgrade is an
 const END_GRACE_MS = 10_000; // a refused visitor connection is dropped after this
 // Advertised to clients so they can refuse options an older server would
 // silently ignore (an unprotected tunnel when --basic-auth was asked for).
-const FEATURES = ['basic-auth', 'takeover', 'error-codes'];
+const FEATURES = ['basic-auth', 'allow-ip', 'takeover', 'error-codes'];
 const STATUS_TEXT = { 400: 'Bad Request', 401: 'Unauthorized', 403: 'Forbidden', 404: 'Not Found', 408: 'Request Timeout', 426: 'Upgrade Required' };
 const LF = 0x0a;
 
@@ -83,12 +86,13 @@ class TokenBucket {
 
 // One registered tunnel: the control socket plus its pool of idle data sockets.
 class Tunnel {
-  constructor({ subdomain, token, name, control, basicAuthHash = null }) {
+  constructor({ subdomain, token, name, control, basicAuthHash = null, allowList = null }) {
     this.subdomain = subdomain;
     this.token = token;
     this.name = name;
     this.control = control;
     this.basicAuthHash = basicAuthHash;
+    this.allowList = allowList;
     this.idle = []; // pooled data WebSockets
     this.waiters = new Set(); // public connections waiting for a pool socket
     this.bucket = new TokenBucket();
@@ -277,9 +281,7 @@ export function runServer(opts) {
     }
   }
 
-  // TUNL_* are the pre-rename variable names. Servers installed before the
-  // rename still set them, so keep reading them until those are migrated.
-  const adminPassword = opts.adminPassword ?? process.env.PORTHOP_ADMIN_PASSWORD ?? process.env.TUNL_ADMIN_PASSWORD;
+  const adminPassword = opts.adminPassword ?? process.env.PORTHOP_ADMIN_PASSWORD;
   const adminPanel = adminPassword
     ? new AdminPanel({
       password: adminPassword,
@@ -336,6 +338,17 @@ export function runServer(opts) {
       const problem = validateBasicAuth(msg.basicAuth);
       if (problem) return rejectRegister(ws, `--basic-auth ${problem}`, { code: 'invalid_basic_auth' });
       basicAuthHash = hashSecret(msg.basicAuth);
+    }
+    let allowList = null;
+    if (msg.allowIps !== undefined) {
+      try {
+        if (!Array.isArray(msg.allowIps) || !msg.allowIps.every((entry) => typeof entry === 'string')) {
+          throw new TypeError('--allow-ip must be a list of addresses');
+        }
+        allowList = parseAllowList(msg.allowIps);
+      } catch (error) {
+        return rejectRegister(ws, error.message, { code: 'invalid_allow_ip' });
+      }
     }
 
     let subdomain = typeof msg.subdomain === 'string' ? msg.subdomain.toLowerCase().trim() : undefined;
@@ -401,15 +414,15 @@ export function runServer(opts) {
       return rejectRegister(ws, 'could not assign a free subdomain, try again', { code: 'no_free_subdomain', retry: true });
     }
 
-    const tunnel = new Tunnel({ subdomain, token: ws.token, name: entry.name, control: ws, basicAuthHash });
+    const tunnel = new Tunnel({ subdomain, token: ws.token, name: entry.name, control: ws, basicAuthHash, allowList });
     ws.tunnel = tunnel;
     ws.registering = false;
     registry.set(subdomain, tunnel);
 
     const url = `${scheme}://${subdomain}.${domainRaw}`;
     sendWsJson(ws, { type: 'registered', url, subdomain, server: VERSION, features: FEATURES });
-    const protection = basicAuthHash ? ' with basic auth' : '';
-    logInfo(`${colorize(ansi.cyan, subdomain)}: tunnel registered (${entry.name})${protection} -> ${colorize(ansi.bold, url)}`);
+    const protection = [basicAuthHash && 'basic auth', allowList && 'an IP allowlist'].filter(Boolean).join(' and ');
+    logInfo(`${colorize(ansi.cyan, subdomain)}: tunnel registered (${entry.name})${protection ? ` with ${protection}` : ''} -> ${colorize(ansi.bold, url)}`);
     return undefined;
   }
 
@@ -470,8 +483,8 @@ export function runServer(opts) {
     }
     if (pathname.startsWith('/_admin')) {
       if (!adminPanel) {
-        res.writeHead(404, { 'Content-Type': 'text/plain' });
-        res.end('porthop: not found\n');
+        res.writeHead(404, PAGE_HEADERS);
+        res.end(pages.pageNotFound());
         return;
       }
       void adminPanel.handle(req, res, pathname).catch(() => {
@@ -480,10 +493,14 @@ export function runServer(opts) {
       });
       return;
     }
-    if (pathname === '/' || pathname === '/_health') {
-      const revision = process.env.PORTHOP_REVISION || process.env.TUNL_REVISION || 'dev';
-      res.writeHead(200, { 'Content-Type': 'text/plain; charset=utf-8' });
-      res.end(`porthop server v${VERSION} ${revision}\n`);
+    if (pathname === '/_health') {
+      res.writeHead(200, { 'Content-Type': 'text/plain; charset=utf-8', 'Cache-Control': 'no-store' });
+      res.end(`porthop server v${VERSION} ${process.env.PORTHOP_REVISION || 'dev'}\n`);
+      return;
+    }
+    if (pathname === '/') {
+      res.writeHead(200, PAGE_HEADERS);
+      res.end(landingPage(domainRaw));
       return;
     }
     if (pathname === CONTROL_PATH || pathname === DATA_PATH) {
@@ -491,8 +508,8 @@ export function runServer(opts) {
       res.end('porthop: WebSocket upgrade required\n');
       return;
     }
-    res.writeHead(404, { 'Content-Type': 'text/plain' });
-    res.end('porthop: not found\n');
+    res.writeHead(404, PAGE_HEADERS);
+    res.end(pages.pageNotFound());
   });
   internalServer.on('clientError', (err, socket) => {
     try {
@@ -570,11 +587,14 @@ export function runServer(opts) {
     conn._porthopHeadOnly = info.method === 'HEAD';
     const sub = subdomainFromHost(host, baseDomain);
     if (sub === undefined || sub === null || sub === '') {
-      return connEnd(conn, errors.notFound());
+      return connEnd(conn, errors.notFound(host));
     }
     const tunnel = registry.get(sub);
     if (!tunnel || tunnel.dead) {
-      return connEnd(conn, errors.notFound());
+      return connEnd(conn, errors.notFound(host));
+    }
+    if (tunnel.allowList && !tunnel.allowList.allows(visitorAddress(conn.remoteAddress, (name) => headerValue(info, name)))) {
+      return connEnd(conn, errors.forbidden());
     }
     if (tunnel.basicAuthHash && !basicAuthMatches(headerValue(info, 'authorization'), tunnel.basicAuthHash)) {
       return connEnd(conn, errors.authRequired());

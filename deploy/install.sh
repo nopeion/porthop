@@ -553,7 +553,7 @@ print_summary() {
     printf '\nYour auth key (shown only once, keep it private):\n  %s\n' "$FIRST_KEY"
     printf '\nOn your computer (Node.js 20+):\n'
     printf '  npx porthop authtoken %s --server %s\n' "$FIRST_KEY" "$DOMAIN"
-    printf '  npx porthop http 3000\n'
+    printf '  npx porthop 3000\n'
     printf '\nThat key also has a stable URL: %s\n' "$FIRST_URL"
   fi
   if ! getent ahosts "probe.$DOMAIN" >/dev/null 2>&1; then

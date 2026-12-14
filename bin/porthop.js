@@ -24,7 +24,19 @@ process.on('unhandledRejection', (err) => {
   process.stderr.write(`${colorize(ansi.red, `porthop: unhandled rejection: ${err?.stack ?? err?.message ?? err}`)}\n`);
 });
 
-const [command, ...rest] = process.argv.slice(2);
+const COMMANDS = new Set(['server', 'http', 'serve', 'authtoken', 'keys', 'config', 'help']);
+let [command, ...rest] = process.argv.slice(2);
+// `porthop 3000` is `porthop http 3000`.
+if (command !== undefined && !COMMANDS.has(command) && looksLikeTarget(command)) {
+  rest = [command, ...rest];
+  command = 'http';
+}
+
+function looksLikeTarget(value) {
+  return /^\d{1,5}$/.test(value)
+    || /^https?:\/\//i.test(value)
+    || /^(\[[0-9a-f:.]+\]|[a-z0-9.-]+):\d{1,5}$/i.test(value);
+}
 
 for (const signal of ['SIGINT', 'SIGTERM']) {
   // Set up here so Ctrl+C always terminates the process if a run function has
@@ -39,6 +51,9 @@ try {
       break;
     case 'http':
       cmdHttp(rest);
+      break;
+    case 'serve':
+      cmdServe(rest);
       break;
     case 'authtoken':
       cmdAuthtoken(rest);
@@ -96,35 +111,68 @@ function cmdServer(argv) {
     .catch((err) => fail(String(err.message ?? err)));
 }
 
+// Options shared by `porthop http` and `porthop serve`. A function: the
+// commands run while this file is still loading.
+function tunnelOptionSpec() {
+  return {
+    subdomain: { type: 'string' },
+    'basic-auth': { type: 'string' },
+    'allow-ip': { type: 'string' },
+    ttl: { type: 'string' },
+    'no-inspect': { type: 'boolean' },
+    'no-copy': { type: 'boolean' },
+    insecure: { type: 'boolean' },
+  };
+}
+
+function tunnelOptions(values) {
+  return {
+    subdomain: values.subdomain,
+    // The environment keeps the password out of the process list.
+    basicAuth: values['basic-auth'] ?? (process.env.PORTHOP_BASIC_AUTH || undefined),
+    allowIp: values['allow-ip'],
+    ttl: values.ttl,
+    inspect: !values['no-inspect'],
+    noCopy: values['no-copy'],
+    insecure: values.insecure,
+  };
+}
+
 function cmdHttp(argv) {
   const { values, positionals } = parseArgs({
     args: argv,
-    options: {
-      subdomain: { type: 'string' },
-      'host-header': { type: 'string' },
-      'basic-auth': { type: 'string' },
-      'no-inspect': { type: 'boolean' },
-      insecure: { type: 'boolean' },
-    },
+    options: { ...tunnelOptionSpec(), 'host-header': { type: 'string' } },
     allowPositionals: true,
     strict: true,
   });
   if (positionals.length !== 1) {
-    fail('usage: porthop http <port | host:port | https://host:port> [--subdomain name] [--basic-auth user:pass] [--host-header rewrite] [--no-inspect]');
+    fail('usage: porthop http <port | host:port | https://host:port> [options]  (see porthop --help)');
   }
   if (values['host-header'] != null && values['host-header'] !== 'rewrite') {
     fail('--host-header only accepts "rewrite"');
   }
-  // The environment keeps the password out of the process list.
-  const basicAuth = values['basic-auth'] ?? (process.env.PORTHOP_BASIC_AUTH || undefined);
   import('../src/client.js')
     .then(({ runHttpTunnel }) => runHttpTunnel(positionals[0], {
-      subdomain: values.subdomain,
+      ...tunnelOptions(values),
       hostHeader: values['host-header'],
-      basicAuth,
-      inspect: !values['no-inspect'],
-      insecure: values.insecure,
     }))
+    .catch((err) => fail(String(err.message ?? err)));
+}
+
+function cmdServe(argv) {
+  const { values, positionals } = parseArgs({
+    args: argv,
+    options: tunnelOptionSpec(),
+    allowPositionals: true,
+    strict: true,
+  });
+  if (positionals.length > 1) fail('usage: porthop serve [folder] [options]  (see porthop --help)');
+  const folder = positionals[0] ?? '.';
+  Promise.all([import('../src/serve.js'), import('../src/client.js')])
+    .then(async ([{ startStaticServer }, { runHttpTunnel }]) => {
+      const site = await startStaticServer(folder);
+      runHttpTunnel(`127.0.0.1:${site.port}`, { ...tunnelOptions(values), targetLabel: `folder ${folder}` });
+    })
     .catch((err) => fail(String(err.message ?? err)));
 }
 
@@ -276,28 +324,34 @@ function cmdConfig(argv) {
 }
 
 function printUsage() {
-  process.stdout.write(
-    `porthop v${VERSION}, a small self-hosted ngrok
+  process.stdout.write(`porthop v${VERSION}: share a local app over HTTPS from your own server
 
-  on your computer:
-    porthop authtoken <KEY> --server tunnel.example.com
-    porthop http 3000                          # public HTTPS URL -> localhost:3000
-    porthop http 3000 --subdomain myapp        # ask for a fixed subdomain
-    porthop http 192.168.1.20:8080             # forward to another host
-    porthop http https://localhost:8443        # a local HTTPS service (cert not checked)
-    porthop http 3000 --basic-auth user:pass   # visitors need a password (or PORTHOP_BASIC_AUTH)
-    porthop http 3000 --host-header rewrite    # the app sees Host: localhost:3000
-    porthop http 3000 --no-inspect             # no inspector at http://127.0.0.1:4040
-    porthop http 3000 --insecure               # ws:// to a server without TLS (local testing)
-    porthop config show | porthop config set-server <host>
+Usage
+  porthop <port>                       same as porthop http <port>
+  porthop http <target> [options]      target: 3000, host:port or https://host:port
+  porthop serve [folder] [options]     share a folder (default: the current one)
+  porthop authtoken <key> --server <host>
+  porthop config show
+  porthop config set-server <host>
 
-  on the server:
-    porthop server --domain tunnel.example.com [--port 8080] [--host 0.0.0.0]
-                   [--tokens tokens.json] [--token <key>]... [--ask-port 8081] [--scheme http]
-    porthop keys create [--name laptop] [--subdomain name] [--any-subdomain] [--json]
-    porthop keys list [--json] | porthop keys revoke <id>    # --tokens <file> or $PORTHOP_TOKENS
+Options for http and serve
+  --subdomain <name>       ask for this subdomain
+  --basic-auth <user:pw>   ask visitors for a password (or set PORTHOP_BASIC_AUTH)
+  --allow-ip <list>        allow only these addresses or ranges, comma separated
+  --ttl <duration>         close the tunnel after 30m, 2h, 1d and so on
+  --host-header rewrite    send the target's host as Host (http only)
+  --no-inspect             turn off the inspector at http://127.0.0.1:4040
+  --no-copy                do not copy the address to the clipboard
+  --insecure               use ws:// for a server without TLS (local testing)
 
-  docs: https://github.com/nopeion/porthop#readme
-`,
-  );
+Server
+  porthop server --domain <host> [--port 8080] [--host 0.0.0.0] [--tokens tokens.json]
+                 [--token <key>]... [--ask-port 8081] [--scheme http]
+  porthop keys create [--name laptop] [--subdomain name] [--any-subdomain] [--json]
+  porthop keys list [--json]
+  porthop keys revoke <id>
+  Key commands use --tokens <file> or PORTHOP_TOKENS.
+
+Docs: https://github.com/nopeion/porthop
+`);
 }

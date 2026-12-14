@@ -221,3 +221,71 @@ async function waitForJson(url, accept, timeoutMs = 5_000) {
   }, url, timeoutMs);
   return value;
 }
+
+test('porthop <port> is short for porthop http <port>, and --ttl closes the tunnel on time', async (t) => {
+  const appPort = await echoApp(t, '127.0.0.1');
+  const { port, server } = await startServer(t, { tokens: { [TOKEN]: { name: 'client', subdomain: 'shortapp' } } });
+  const home = path.join(tempDir(t, 'porthop-short-'), 'home');
+  fs.mkdirSync(path.join(home, '.config', 'porthop'), { recursive: true });
+  fs.writeFileSync(path.join(home, '.config', 'porthop', 'config.json'), JSON.stringify({ server: `127.0.0.1:${port}`, authtoken: TOKEN }));
+  const started = Date.now();
+  const child = spawn(process.execPath, [cliPath, String(appPort), '--no-inspect', '--insecure', '--ttl', '10s'], {
+    env: { ...process.env, HOME: home, USERPROFILE: home, NO_COLOR: '1' },
+    stdio: ['ignore', 'pipe', 'pipe'],
+  });
+  let output = '';
+  child.stdout.on('data', (chunk) => { output += chunk; });
+  child.stderr.on('data', (chunk) => { output += chunk; });
+  const exited = once(child, 'exit');
+  t.after(() => child.kill());
+  await waitFor(() => /tunnel ready: (\S+)/.test(output), `the tunnel URL in:\n${output}`, 10_000);
+  assert.match(output, /closes {6}at \d\d:\d\d \(--ttl 10s\)/);
+  const response = await get(port, `${/tunnel ready: (\S+)/.exec(output)[1]}/short`);
+  assert.equal(response.status, 200);
+
+  const [code] = await exited;
+  assert.equal(code, 0, output);
+  assert.match(output, /time limit of --ttl 10s reached/);
+  assert.ok(Date.now() - started >= 9_500, 'not before its time');
+  await waitFor(() => !server.registry.has('shortapp'), 'the tunnel to be gone');
+});
+
+test('the client refuses --allow-ip against a server that would ignore it', async (t) => {
+  const server = http.createServer();
+  const wss = new WebSocketServer({ server });
+  wss.on('connection', (ws) => {
+    ws.on('message', () => ws.send(JSON.stringify({ type: 'registered', url: 'http://old.old.test', subdomain: 'old', features: ['basic-auth'] })));
+  });
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+  t.after(() => {
+    for (const ws of wss.clients) ws.terminate();
+    server.close();
+  });
+  const client = startClient(t, server.address().port, ['3000', '--no-inspect', '--allow-ip', '203.0.113.0/24']);
+  const [code] = await client.exited;
+  assert.equal(code, 1, client.output());
+  assert.match(client.output(), /older than 1\.2\.0 and would ignore --allow-ip/);
+});
+
+test('porthop serve shares a folder through the tunnel', async (t) => {
+  const folder = tempDir(t, 'porthop-share-');
+  fs.writeFileSync(path.join(folder, 'hello.txt'), 'shared file');
+  fs.writeFileSync(path.join(folder, '.env'), 'SECRET=1');
+  const { port } = await startServer(t, { tokens: { [TOKEN]: { name: 'client', subdomain: 'shared' } } });
+  const home = path.join(tempDir(t, 'porthop-serve-home-'), 'home');
+  fs.mkdirSync(path.join(home, '.config', 'porthop'), { recursive: true });
+  fs.writeFileSync(path.join(home, '.config', 'porthop', 'config.json'), JSON.stringify({ server: `127.0.0.1:${port}`, authtoken: TOKEN }));
+  const child = spawn(process.execPath, [cliPath, 'serve', folder, '--no-inspect', '--insecure'], {
+    env: { ...process.env, HOME: home, USERPROFILE: home, NO_COLOR: '1' },
+    stdio: ['ignore', 'pipe', 'pipe'],
+  });
+  let output = '';
+  child.stdout.on('data', (chunk) => { output += chunk; });
+  child.stderr.on('data', (chunk) => { output += chunk; });
+  t.after(() => child.kill());
+  await waitFor(() => /tunnel ready: (\S+)/.test(output), `the tunnel URL in:\n${output}`, 10_000);
+  const url = /tunnel ready: (\S+)/.exec(output)[1];
+  assert.match(output, /→ folder /);
+  assert.equal((await get(port, `${url}/hello.txt`)).body, 'shared file');
+  assert.equal((await get(port, `${url}/.env`)).status, 404);
+});

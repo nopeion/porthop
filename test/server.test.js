@@ -93,7 +93,7 @@ test('validates ports and configured server hosts strictly', () => {
 test('routes the owner panel only on the bare server host', async () => {
   const page = await requestTunnelAsset(port, '/_admin', 'porthop.test');
   assert.equal(page.status, 200);
-  assert.match(page.body.toString(), /Owner sign in/);
+  assert.match(page.body.toString(), /<h1>Sign in<\/h1>/);
   const api = await requestTunnelAsset(port, '/_admin/api/keys', 'porthop.test');
   assert.equal(api.status, 401);
   const wildcard = await requestTunnelAsset(port, '/_admin', 'other.porthop.test');

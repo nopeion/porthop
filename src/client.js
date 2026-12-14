@@ -9,6 +9,7 @@ import net from 'node:net';
 import tls from 'node:tls';
 import process from 'node:process';
 import { createRequire } from 'node:module';
+import { copyToClipboard } from './clipboard.js';
 import { loadConfig } from './config.js';
 import { Inspector } from './inspector.js';
 import {
@@ -24,6 +25,8 @@ import {
   targetLabel,
   terminateQuietly,
   validateBasicAuth,
+  parseAllowList,
+  parseDuration,
 } from './util.js';
 
 const require = createRequire(import.meta.url);
@@ -48,6 +51,8 @@ export function runHttpTunnel(targetRaw, opts) {
     const problem = validateBasicAuth(opts.basicAuth);
     if (problem) throw new TypeError(`--basic-auth ${problem}`);
   }
+  if (opts.allowIp !== undefined) opts.allowIps = parseAllowList(opts.allowIp).entries;
+  if (opts.ttl !== undefined) opts.ttlMs = parseDuration(opts.ttl);
 
   const cfg = loadConfig();
   if (!cfg.authtoken) {
@@ -63,7 +68,7 @@ export function runHttpTunnel(targetRaw, opts) {
 class Client {
   constructor(target, opts, cfg) {
     this.target = target;
-    this.targetLabel = targetLabel(target);
+    this.targetLabel = opts.targetLabel ?? targetLabel(target);
     this.opts = opts;
     this.token = String(cfg.authtoken);
     this.scheme = opts.insecure ? 'ws' : 'wss';
@@ -87,10 +92,13 @@ class Client {
     this.inspector = null;
     this.heartbeat = null;
     this.lastSeen = 0;
+    this.closesAt = opts.ttlMs ? Date.now() + opts.ttlMs : null;
   }
 
   start() {
-    const inspector = this.opts.inspect ? new Inspector({ port: 4040, dial: () => this.dialLocal() }) : null;
+    const inspector = this.opts.inspect
+      ? new Inspector({ port: 4040, dial: () => this.dialLocal(), origin: () => this.url })
+      : null;
     this.inspector = inspector;
     ui.client = this;
     ui.start();
@@ -103,6 +111,12 @@ class Client {
     this.sigHandler = () => this.stop();
     process.on('SIGINT', this.sigHandler);
     process.on('SIGTERM', this.sigHandler);
+    if (this.closesAt) {
+      this.ttlTimer = setTimeout(() => {
+        ui.log(colorize(ansi.gray, `time limit of --ttl ${this.opts.ttl} reached; closing the tunnel`));
+        this.stop();
+      }, this.opts.ttlMs);
+    }
     this.connect();
     return this;
   }
@@ -124,6 +138,7 @@ class Client {
       this.startHeartbeat(ws);
       const register = { type: 'register', subdomain: this.subdomain, version: VERSION };
       if (this.opts.basicAuth !== undefined) register.basicAuth = this.opts.basicAuth;
+      if (this.opts.allowIps !== undefined) register.allowIps = this.opts.allowIps;
       this.sendJson(ws, register);
     });
     ws.on('ping', () => {
@@ -214,6 +229,10 @@ class Client {
       this.fatal('this server runs a porthop older than 1.1.0 and would ignore --basic-auth, leaving the tunnel public. Upgrade the server or drop --basic-auth.');
       return;
     }
+    if (this.opts.allowIps !== undefined && !features.includes('allow-ip')) {
+      this.fatal('this server runs a porthop older than 1.2.0 and would ignore --allow-ip, leaving the tunnel open to everyone. Upgrade the server or drop --allow-ip.');
+      return;
+    }
     const wasRetrying = this.reconnectAttempt > 0;
     this.reconnectAttempt = 0;
     this.epoch += 1;
@@ -235,11 +254,17 @@ class Client {
     // Without a terminal the banner is printed once, before registration, so
     // this line is the only place the URL appears: print it even when the
     // first attempts failed.
-    ui.log(
-      wasRetrying && this.announced
-        ? colorize(ansi.green, `reconnected: ${this.url}`)
-        : colorize(ansi.bold, `tunnel ready: ${this.url}`),
-    );
+    if (wasRetrying && this.announced) {
+      ui.log(colorize(ansi.green, `reconnected: ${this.url}`));
+    } else if (!this.announced && ui.enabled && !this.opts.noCopy) {
+      // In a terminal, put the address on the clipboard too.
+      const url = this.url;
+      void copyToClipboard(url).then((copied) => {
+        ui.log(colorize(ansi.bold, `tunnel ready: ${url}`) + (copied ? colorize(ansi.gray, ' (copied to clipboard)') : ''));
+      });
+    } else {
+      ui.log(colorize(ansi.bold, `tunnel ready: ${this.url}`));
+    }
     this.announced = true;
     // Fill the idle pool.
     for (let i = 0; i < POOL_SIZE; i += 1) this.openDataSocket();
@@ -292,6 +317,7 @@ class Client {
     if (this.stopping) return;
     this.stopping = true;
     this.stopHeartbeat();
+    clearTimeout(this.ttlTimer);
     if (this.reconnectTimer) {
       clearTimeout(this.reconnectTimer);
       this.reconnectTimer = null;
@@ -613,10 +639,14 @@ const ui = {
       `${colorize(ansi.bold, 'porthop')} ${colorize(ansi.gray, `v${VERSION} · ${c.scheme}://${c.serverHostLabel}`)}`,
     );
     lines.push(`  status      ${statusText(c.status, c.statusDetail)}`);
-    const protection = c.opts.basicAuth !== undefined ? colorize(ansi.gray, ' (basic auth)') : '';
+    const guards = [c.opts.basicAuth !== undefined && 'password', c.opts.allowIps && 'IP allowlist'].filter(Boolean);
+    const protection = guards.length ? colorize(ansi.gray, ` (${guards.join(', ')})`) : '';
     lines.push(
-      `  forwarding  ${c.url ? colorize(ansi.cyan, c.url) : colorize(ansi.yellow, '(registering…)')} → ${c.targetLabel}${protection}`,
+      `  forwarding  ${c.url ? link(c.url, colorize(ansi.cyan, c.url)) : colorize(ansi.yellow, '(registering…)')} → ${c.targetLabel}${protection}`,
     );
+    if (c.closesAt) {
+      lines.push(`  closes      ${colorize(ansi.gray, `at ${hhmmss(new Date(c.closesAt)).slice(0, 5)} (--ttl ${c.opts.ttl})`)}`);
+    }
     if (c.inspector) {
       lines.push(
         `  inspector   ${c.inspector.url ? colorize(ansi.blue, c.inspector.url) : colorize(ansi.gray, 'starting…')}`,
@@ -629,6 +659,16 @@ const ui = {
     return lines;
   },
 };
+
+// A clickable URL in terminals that support OSC 8 hyperlinks. Elsewhere the
+// escape is left out; most terminals turn plain URLs into links anyway.
+const HYPERLINKS = ui.enabled
+  && process.env.TERM !== 'dumb'
+  && (process.platform !== 'win32' || Boolean(process.env.WT_SESSION || process.env.TERM_PROGRAM));
+
+function link(url, text) {
+  return HYPERLINKS ? `\x1b]8;;${url}\x1b\\${text}\x1b]8;;\x1b\\` : text;
+}
 
 function statusText(status, detail) {
   const suffix = detail ? colorize(ansi.gray, ` (${detail})`) : '';

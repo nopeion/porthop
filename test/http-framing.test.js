@@ -9,8 +9,11 @@ import {
   parseTarget,
   targetHostHeader,
   targetLabel,
+  parseAllowList,
+  parseDuration,
   tokensMatch,
   validateBasicAuth,
+  visitorAddress,
 } from '../src/util.js';
 
 const head = (text) => Buffer.from(text, 'latin1');
@@ -140,4 +143,33 @@ test('tokensMatch compares a presented value with a stored secret exactly', () =
   assert.equal(tokensMatch('ünïcode', 'ünïcode'), true);
   assert.equal(tokensMatch('', ''), false);
   assert.equal(tokensMatch(undefined, 'x'), false);
+});
+
+test('visitorAddress trusts only the proxy on loopback, and its last X-Forwarded-For entry', () => {
+  const headers = (map) => (name) => map[name];
+  assert.equal(visitorAddress('203.0.113.5', headers({ 'x-forwarded-for': '1.1.1.1' })), '203.0.113.5', 'a direct visitor cannot claim another address');
+  assert.equal(visitorAddress('127.0.0.1', headers({ 'x-forwarded-for': '6.6.6.6, 198.51.100.4' })), '198.51.100.4');
+  assert.equal(visitorAddress('::ffff:127.0.0.1', headers({ 'x-real-ip': '198.51.100.9' })), '198.51.100.9');
+  assert.equal(visitorAddress('::1', headers({ 'x-forwarded-for': 'garbage' })), '::1');
+});
+
+test('parseAllowList accepts addresses and ranges, and nothing else', () => {
+  const list = parseAllowList('203.0.113.7, 10.0.0.0/8,2001:db8::/32');
+  assert.deepEqual(list.entries, ['203.0.113.7', '10.0.0.0/8', '2001:db8::/32']);
+  assert.equal(list.allows('203.0.113.7'), true);
+  assert.equal(list.allows('::ffff:10.20.30.40'), true);
+  assert.equal(list.allows('2001:db8:1::1'), true);
+  assert.equal(list.allows('203.0.113.8'), false);
+  for (const bad of ['', 'example.com', '10.0.0.0/33', '1.2.3.4/8/1', '1.2.3']) {
+    assert.throws(() => parseAllowList(bad), /--allow-ip/, JSON.stringify(bad));
+  }
+});
+
+test('parseDuration reads 90s, 30m, 2h, 1h30m and 1d', () => {
+  assert.equal(parseDuration('90s'), 90_000);
+  assert.equal(parseDuration('30m'), 1_800_000);
+  assert.equal(parseDuration('1h30m'), 5_400_000);
+  assert.equal(parseDuration('1d'), 86_400_000);
+  assert.throws(() => parseDuration('5s'), /between 10s and 30d/);
+  assert.throws(() => parseDuration('2 hours'), /not a duration/);
 });

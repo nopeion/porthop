@@ -6,6 +6,7 @@
 import http from 'node:http';
 import zlib from 'node:zlib';
 import { BodyFramer, hhmmss, logWarn } from './util.js';
+import { BASE_CSS } from './pages.js';
 
 const HOST = '127.0.0.1';
 const PORT_ATTEMPTS = 10;
@@ -17,9 +18,11 @@ const DECODED_LIMIT = 4 * 1024 * 1024;
 const CRLF2 = Buffer.from('\r\n\r\n');
 
 export class Inspector {
-  constructor({ port = 4040, dial = null, maxEntries = MAX_ENTRIES, bodyLimit = BODY_LIMIT } = {}) {
+  // origin() returns the tunnel's public URL, for "Copy as cURL".
+  constructor({ port = 4040, dial = null, origin = () => null, maxEntries = MAX_ENTRIES, bodyLimit = BODY_LIMIT } = {}) {
     this.port = port;
     this.dial = dial;
+    this.origin = origin;
     this.maxEntries = maxEntries;
     this.bodyLimit = bodyLimit;
     this.entries = [];
@@ -147,7 +150,7 @@ export class Inspector {
     const one = /^\/api\/requests\/(\d+)$/.exec(path);
     if (one) {
       const entry = this.find(Number(one[1]));
-      return entry ? sendJson(res, 200, entry.details()) : sendJson(res, 404, { error: 'no such request' });
+      return entry ? sendJson(res, 200, entry.details(this.origin())) : sendJson(res, 404, { error: 'no such request' });
     }
     // The 1.0 inspector's JSON endpoint.
     if (path === '/json') {
@@ -222,12 +225,13 @@ class Exchange {
     };
   }
 
-  details() {
+  details(origin = null) {
     const replayProblem = this.replayProblem();
     return {
       ...this.summary(),
       canReplay: replayProblem === null,
       replayProblem,
+      curl: this.curl(origin),
       request: this.req.head ? {
         line: this.req.head.line,
         headers: this.req.head.headers,
@@ -239,6 +243,33 @@ class Exchange {
         body: this.websocket ? { size: this.res.size, text: null, note: 'WebSocket frames are not captured' } : this.res.describe(),
       } : null,
     };
+  }
+
+  // The request as a curl command against the public URL. Headers the
+  // tunnel or curl sets on its own are left out.
+  curl(origin) {
+    const head = this.req.head;
+    if (!head?.method || !head.target) return null;
+    const host = this.req.header('host');
+    const base = (origin || (host ? `https://${host}` : '')).replace(/\/+$/, '');
+    if (!base) return null;
+    const url = /^https?:\/\//i.test(head.target) ? head.target : `${base}${head.target}`;
+    const method = head.method === 'HEAD' ? ' --head' : head.method === 'GET' ? '' : ` -X ${head.method}`;
+    const args = [`curl${method} ${shellQuote(url)}`];
+    if (this.req.header('accept-encoding')) args.push('--compressed');
+    for (const [name, value] of head.headers) {
+      if (!CURL_SKIPPED_HEADERS.has(name.toLowerCase())) args.push(`-H ${shellQuote(`${name}: ${value}`)}`);
+    }
+    let note = null;
+    if (this.req.size > 0) {
+      const body = this.req.describe();
+      if (typeof body.text === 'string' && !body.truncated) {
+        args.push(`--data-binary ${shellQuote(body.text)}`);
+      } else {
+        note = body.truncated ? 'The body was too large to keep and is left out.' : 'The binary body is left out.';
+      }
+    }
+    return { command: args.join(' \\\n  '), note };
   }
 
   replayProblem() {
@@ -333,6 +364,16 @@ class Side {
       truncated: this.truncated,
     });
   }
+}
+
+const CURL_SKIPPED_HEADERS = new Set([
+  'host', 'content-length', 'connection', 'keep-alive', 'proxy-connection', 'transfer-encoding', 'te',
+  'upgrade', 'accept-encoding', 'x-forwarded-for', 'x-forwarded-proto', 'x-forwarded-host', 'x-real-ip',
+]);
+
+// POSIX shell single quotes.
+function shellQuote(text) {
+  return `'${String(text).replace(/'/g, "'\\''")}'`;
 }
 
 function isInterim(statusLine) {
@@ -432,42 +473,63 @@ const PAGE_HTML = `<!doctype html>
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>porthop inspector</title>
+<title>Inspector · porthop</title>
 <link rel="stylesheet" href="/app.css">
 <script src="/app.js" defer></script>
 </head>
 <body>
-<header>
-  <h1>porthop <span>inspector</span></h1>
-  <p id="count" class="muted"></p>
-  <button id="clear" class="quiet">Clear</button>
+<header class="bar">
+  <span class="mark">porthop</span>
+  <span class="muted">inspector</span>
+  <span id="count" class="count muted"></span>
+  <button id="clear" class="quiet small">Clear</button>
 </header>
 <main>
   <section class="list" aria-label="Requests">
     <table>
-      <thead><tr><th>time</th><th>method</th><th>path</th><th>status</th><th>duration</th></tr></thead>
+      <thead><tr><th>Time</th><th>Method</th><th>Path</th><th>Status</th><th>Duration</th></tr></thead>
       <tbody id="rows"></tbody>
     </table>
-    <p id="empty" class="muted">No requests yet. Open your public URL.</p>
+    <p id="empty">No requests yet. Open your public address and they appear here.</p>
   </section>
-  <section id="detail" class="detail" aria-label="Request details" hidden></section>
+  <section id="detail" class="detail" aria-label="Request details">
+    <p class="muted">Select a request to see its headers and body.</p>
+  </section>
 </main>
 </body>
 </html>`;
 
-const PAGE_CSS = `:root{color-scheme:light dark;--bg:#fff;--fg:#1c1e21;--muted:#6b7280;--line:#e5e7eb;--hover:#f5f7fa;--sel:#e8f0fe;--accent:#1d5f70;--ok:#2f7d55;--warn:#a15c07;--bad:#b42318;--code:#f6f8fa}
-@media (prefers-color-scheme:dark){:root{--bg:#111418;--fg:#e6e8eb;--muted:#9aa3ad;--line:#2a2f36;--hover:#1a1f25;--sel:#1d2a3a;--accent:#5fb3c7;--ok:#5cc48b;--warn:#e0a44a;--bad:#f07167;--code:#181c21}}
-*{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--fg);font:13px/1.45 ui-sans-serif,system-ui,-apple-system,"Segoe UI",sans-serif}
-header{display:flex;align-items:center;gap:16px;padding:12px 18px;border-bottom:1px solid var(--line)}h1{font-size:16px;margin:0}h1 span{color:var(--muted);font-weight:500}
-#count{margin:0;flex:1}.muted{color:var(--muted)}button{font:inherit;border:1px solid var(--accent);background:var(--accent);color:#fff;border-radius:5px;padding:5px 12px;cursor:pointer}button.quiet{background:transparent;color:var(--accent)}button:disabled{opacity:.5;cursor:default}
-main{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1fr);height:calc(100vh - 53px)}.list{overflow:auto;border-right:1px solid var(--line)}
-table{border-collapse:collapse;width:100%;font-family:ui-monospace,SFMono-Regular,Consolas,monospace;font-size:12px}th{position:sticky;top:0;background:var(--bg);text-align:left;color:var(--muted);font-weight:500;font-size:11px;text-transform:uppercase;padding:6px 10px;border-bottom:1px solid var(--line)}
-td{padding:5px 10px;border-bottom:1px solid var(--line);white-space:nowrap}td.path{max-width:340px;overflow:hidden;text-overflow:ellipsis}tbody tr{cursor:pointer}tbody tr:hover{background:var(--hover)}tbody tr.selected{background:var(--sel)}
-.s2{color:var(--ok)}.s3{color:var(--accent)}.s4{color:var(--warn)}.s5,.err{color:var(--bad)}#empty{padding:12px 14px}
-.detail{overflow:auto;padding:14px 18px}.detail h2{font-size:14px;margin:0 0 4px;font-family:ui-monospace,SFMono-Regular,Consolas,monospace;overflow-wrap:anywhere}.detail h3{font-size:12px;text-transform:uppercase;color:var(--muted);margin:18px 0 6px}
-.meta{margin:0 0 10px}.actions{display:flex;gap:8px;align-items:center;margin:8px 0 4px}dl{display:grid;grid-template-columns:max-content minmax(0,1fr);gap:2px 12px;margin:0;font-family:ui-monospace,SFMono-Regular,Consolas,monospace;font-size:12px}dt{color:var(--muted)}dd{margin:0;overflow-wrap:anywhere}
-pre{background:var(--code);border:1px solid var(--line);border-radius:5px;padding:10px;margin:6px 0 0;white-space:pre-wrap;overflow-wrap:anywhere;font-size:12px;max-height:420px;overflow:auto}
-@media (max-width:820px){main{grid-template-columns:1fr;height:auto}.list{border-right:0;max-height:45vh}}`;
+const PAGE_CSS = `${BASE_CSS}
+body{height:100vh;display:flex;flex-direction:column}
+.bar{display:flex;align-items:center;gap:12px;padding:14px 20px;border-bottom:1px solid var(--line)}
+.count{font-size:13px}
+#clear{margin-left:auto}
+.small{padding:5px 11px;font-size:13px}
+main{flex:1;min-height:0;display:grid;grid-template-columns:minmax(0,1.1fr) minmax(0,1fr)}
+.list{overflow:auto;border-right:1px solid var(--line)}
+table{border-collapse:collapse;width:100%;font:13px var(--mono)}
+th{position:sticky;top:0;background:var(--bg);text-align:left;color:var(--muted);font:500 11px var(--sans);text-transform:uppercase;letter-spacing:.05em;padding:10px 14px;border-bottom:1px solid var(--line)}
+td{padding:9px 14px;border-bottom:1px solid var(--line);white-space:nowrap}
+td.path{max-width:320px;overflow:hidden;text-overflow:ellipsis}
+tbody tr{cursor:pointer}
+tbody tr:hover{background:var(--soft)}
+tbody tr.selected{background:var(--soft);box-shadow:inset 2px 0 0 var(--fg)}
+.s2{color:var(--ok)}.s4,.s5,.err{color:var(--bad)}
+#empty{padding:24px 20px;color:var(--muted)}
+.detail{overflow:auto;padding:22px 24px}
+.detail h2{font:600 15px var(--mono);margin:0 0 4px;overflow-wrap:anywhere}
+.meta{font-size:13px;color:var(--muted)}
+.actions{display:flex;gap:8px;align-items:center;flex-wrap:wrap;margin:16px 0 4px}
+.actions .muted{font-size:13px}
+.detail h3{font:500 11px var(--sans);text-transform:uppercase;letter-spacing:.05em;color:var(--muted);margin:26px 0 10px}
+.line{font:13px var(--mono);margin-bottom:10px;overflow-wrap:anywhere}
+dl{display:grid;grid-template-columns:max-content minmax(0,1fr);gap:4px 16px;margin:0;font:12.5px var(--mono)}
+dt{color:var(--muted)}
+dd{margin:0;overflow-wrap:anywhere}
+.body-meta{font-size:13px;color:var(--muted);margin-top:14px}
+pre{background:var(--soft);border:1px solid var(--line);border-radius:8px;padding:12px 14px;margin:8px 0 0;white-space:pre-wrap;overflow-wrap:anywhere;max-height:420px;overflow:auto}
+.error{color:var(--bad)}
+@media(max-width:820px){body{height:auto}main{grid-template-columns:1fr}.list{border-right:0;max-height:45vh}}`;
 
 const PAGE_JS = `'use strict';
 const $ = (id) => document.getElementById(id);
@@ -484,27 +546,27 @@ function el(tag, className, text) {
 async function api(path, options = {}) {
   const response = await fetch(path, options);
   const value = await response.json().catch(() => ({}));
-  if (!response.ok) throw new Error(value.error || 'request failed');
+  if (!response.ok) throw new Error(value.error || 'Request failed');
   return value;
 }
 
 function duration(ms) {
   if (ms === null || ms === undefined) return '…';
-  if (ms < 1000) return Math.max(1, Math.round(ms)) + 'ms';
-  return (ms / 1000).toFixed(ms < 10000 ? 2 : 1) + 's';
+  if (ms < 1000) return Math.max(1, Math.round(ms)) + ' ms';
+  return (ms / 1000).toFixed(ms < 10000 ? 2 : 1) + ' s';
 }
 
 function statusCell(entry) {
-  if (entry.error) return el('td', 'err', entry.status || 'ERR');
+  if (entry.error) return el('td', 'err', entry.status || 'Error');
   if (entry.status === null) return el('td', 'muted', entry.pending ? '…' : '-');
   return el('td', 's' + String(entry.status)[0], entry.status);
 }
 
 function renderList(requests) {
-  const signature = JSON.stringify(requests);
+  const signature = JSON.stringify(requests) + selected;
   if (signature === lastList) return;
   lastList = signature;
-  $('count').textContent = requests.length ? requests.length + ' request(s), newest first' : '';
+  $('count').textContent = requests.length ? requests.length + (requests.length === 1 ? ' request' : ' requests') : '';
   $('empty').hidden = requests.length > 0;
   const rows = $('rows');
   rows.replaceChildren();
@@ -530,15 +592,15 @@ function headerList(headers) {
 function bodyBlock(body) {
   const box = el('div');
   if (!body || body.size === 0) {
-    box.append(el('p', 'muted', 'No body.'));
+    box.append(el('p', 'body-meta', 'No body'));
     return box;
   }
   const facts = [body.size + ' bytes'];
   if (body.contentType) facts.push(body.contentType);
   if (body.truncated) facts.push('only the start was kept');
-  box.append(el('p', 'muted', facts.join(' · ')));
+  box.append(el('p', 'body-meta', facts.join(' · ')));
   if (body.text === null) {
-    box.append(el('p', 'muted', 'Not shown: ' + (body.note || 'binary') + '.'));
+    box.append(el('p', 'body-meta', 'Not shown: ' + (body.note || 'binary')));
     return box;
   }
   let text = body.text;
@@ -551,28 +613,31 @@ function bodyBlock(body) {
   return box;
 }
 
+function flash(button, text) {
+  const label = button.textContent;
+  button.textContent = text;
+  setTimeout(() => { button.textContent = label; }, 1500);
+}
+
 async function select(id) {
   selected = id;
-  lastList = '';
   const detail = $('detail');
   let entry;
   try {
     entry = await api('/api/requests/' + id);
   } catch (error) {
-    detail.replaceChildren(el('p', 'err', error.message));
-    detail.hidden = false;
+    detail.replaceChildren(el('p', 'error', error.message));
     return;
   }
-  const parts = [];
-  parts.push(el('h2', '', entry.method + ' ' + entry.path));
+  const parts = [el('h2', '', entry.method + ' ' + entry.path)];
   const meta = [entry.time, duration(entry.duration), 'from ' + entry.remote];
   if (entry.replayOf) meta.push('replay of #' + entry.replayOf);
-  parts.push(el('p', 'meta muted', meta.join(' · ')));
-  if (entry.error) parts.push(el('p', 'err', 'Error: ' + entry.error));
+  parts.push(el('p', 'meta', meta.join(' · ')));
+  if (entry.error) parts.push(el('p', 'error', entry.error));
+
   const actions = el('div', 'actions');
-  const replay = el('button', '', 'Replay');
+  const replay = el('button', 'small', 'Replay');
   replay.disabled = !entry.canReplay;
-  if (!entry.canReplay && entry.replayProblem) replay.title = entry.replayProblem;
   replay.addEventListener('click', async () => {
     replay.disabled = true;
     try {
@@ -588,19 +653,35 @@ async function select(id) {
     }
   });
   actions.append(replay);
-  if (!entry.canReplay && entry.replayProblem) actions.append(el('span', 'muted', entry.replayProblem));
+  if (entry.curl) {
+    const curl = el('button', 'quiet small', 'Copy as cURL');
+    curl.addEventListener('click', async () => {
+      try {
+        await navigator.clipboard.writeText(entry.curl.command);
+        flash(curl, 'Copied');
+      } catch {
+        detail.append(el('pre', '', entry.curl.command));
+      }
+    });
+    actions.append(curl);
+  }
+  const notes = [];
+  if (!entry.canReplay && entry.replayProblem) notes.push('Replay is off: ' + entry.replayProblem + '.');
+  if (entry.curl && entry.curl.note) notes.push(entry.curl.note);
+  if (notes.length) actions.append(el('span', 'muted', notes.join(' ')));
   parts.push(actions);
+
   if (entry.request) {
-    parts.push(el('h3', '', 'Request'), el('p', '', entry.request.line), headerList(entry.request.headers), bodyBlock(entry.request.body));
+    parts.push(el('h3', '', 'Request'), el('p', 'line', entry.request.line), headerList(entry.request.headers), bodyBlock(entry.request.body));
   }
   parts.push(el('h3', '', 'Response'));
   if (entry.response) {
-    parts.push(el('p', '', entry.response.line), headerList(entry.response.headers), bodyBlock(entry.response.body));
+    parts.push(el('p', 'line', entry.response.line), headerList(entry.response.headers), bodyBlock(entry.response.body));
   } else {
-    parts.push(el('p', 'muted', entry.pending ? 'Waiting for the local service…' : 'No response.'));
+    parts.push(el('p', 'muted', entry.pending ? 'Waiting for the app…' : 'No response.'));
   }
   detail.replaceChildren(...parts);
-  detail.hidden = false;
+  lastList = '';
   if (entry.pending) setTimeout(() => { if (selected === entry.id) select(entry.id); }, 1000);
 }
 
@@ -614,7 +695,7 @@ async function refresh() {
 $('clear').addEventListener('click', async () => {
   await api('/api/clear', { method: 'POST', headers: { 'X-Porthop-Inspector': '1' } }).catch(() => {});
   selected = null;
-  $('detail').hidden = true;
+  $('detail').replaceChildren(el('p', 'muted', 'Select a request to see its headers and body.'));
   await refresh();
 });
 
