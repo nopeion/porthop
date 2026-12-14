@@ -120,7 +120,7 @@ export const pages = {
     status: '404',
     title: 'No tunnel here',
     text: `${code(host || 'This address')} is not connected right now.`,
-    hint: `If this is your address, start it with ${code('porthop http <port>')}.`,
+    hint: `If this is your address, start it with ${code('porthop <port>')}.`,
   }),
   pageNotFound: () => noticePage({
     status: '404',
