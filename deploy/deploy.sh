@@ -193,7 +193,7 @@ healthy=false
 systemctl enable tunl.service >/dev/null
 if systemctl restart tunl.service; then
   for _ in $(seq 1 30); do
-    if curl --fail --silent --max-time 2 -H 'Host: tunl.nopeion.dev' http://127.0.0.1:8080/_health | grep -Fq "$revision"; then
+    if curl --fail --silent --max-time 2 -H 'Host: localhost' http://127.0.0.1:8080/_health | grep -Fq "$revision"; then
       healthy=true
       break
     fi
