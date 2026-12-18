@@ -173,4 +173,9 @@ export const pages = {
     title: 'Request timed out',
     text: 'The request did not arrive in time.',
   }),
+  serverError: () => noticePage({
+    status: '500',
+    title: 'Something went wrong',
+    text: 'The request could not be completed.',
+  }),
 };

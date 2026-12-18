@@ -57,15 +57,27 @@ const WAIT_FOR_IDLE_MS = 3_000; // wait for a free pool socket before 503
 const PING_INTERVAL_MS = 20_000; // control/data liveness sweep
 const RATE_LIMIT_PER_SEC = 100; // new visitor connections per tunnel
 const MAX_TUNNELS_PER_TOKEN = 5;
+const MAX_POOL_PER_TUNNEL = 64; // caps idle data sockets per tunnel
 const MAX_TAKE_TRIES = 8; // stale pooled sockets skipped before giving up
 const TAKEOVER_PROBE_MS = 2_500; // how long a previous session gets to answer a ping
 const UPGRADE_HOLD_MAX = 64 * 1024; // visitor bytes held until an upgrade is answered
+const STREAM_HWM = 64 * 1024; // 64 KiB stream window reduces backpressure churn
 const END_GRACE_MS = 10_000; // a refused visitor connection is dropped after this
 // Advertised to clients so they can refuse options an older server would
 // silently ignore (an unprotected tunnel when --basic-auth was asked for).
 const FEATURES = ['basic-auth', 'allow-ip', 'takeover', 'error-codes'];
-const STATUS_TEXT = { 400: 'Bad Request', 401: 'Unauthorized', 403: 'Forbidden', 404: 'Not Found', 408: 'Request Timeout', 426: 'Upgrade Required' };
+const STATUS_TEXT = {
+  400: 'Bad Request',
+  401: 'Unauthorized',
+  403: 'Forbidden',
+  404: 'Not Found',
+  408: 'Request Timeout',
+  426: 'Upgrade Required',
+  429: 'Too Many Requests',
+};
 const LF = 0x0a;
+const CRLF2 = Buffer.from('\r\n\r\n');
+const NEED_MORE_MSG = '{"type":"need_more"}';
 
 // Simple token bucket: RATE_LIMIT_PER_SEC new connections per tunnel per second.
 class TokenBucket {
@@ -101,12 +113,13 @@ class Tunnel {
   }
 
   poolPush(ws) {
+    ws._pooled = true;
     this.idle.push(ws);
     this.serveWaiters();
   }
 
   poolTake() {
-    const ws = this.idle.shift() ?? null;
+    const ws = this.idle.pop() ?? null;
     if (ws) ws._pooled = false;
     return ws;
   }
@@ -199,14 +212,18 @@ export function runServer(opts) {
     return n;
   }
 
-  function sendWsJson(ws, obj) {
+  function sendWsText(ws, text) {
     if (ws && ws.readyState === WebSocket.OPEN) {
       try {
-        ws.send(JSON.stringify(obj));
+        ws.send(text);
       } catch {
         /* the close handler cleans up */
       }
     }
+  }
+
+  function sendWsJson(ws, obj) {
+    sendWsText(ws, JSON.stringify(obj));
   }
 
   // Answers a visitor connection with a complete error response. Whatever the
@@ -214,7 +231,7 @@ export function runServer(opts) {
   // half-open socket closes; a peer that never closes is cut off later.
   function connEnd(conn, buf) {
     if (conn?._porthopHeadOnly && Buffer.isBuffer(buf)) {
-      const separator = buf.indexOf('\r\n\r\n');
+      const separator = buf.indexOf(CRLF2);
       if (separator !== -1) buf = buf.subarray(0, separator + 4);
     }
     if (conn && !conn.destroyed && !conn.writableEnded) {
@@ -222,7 +239,8 @@ export function runServer(opts) {
         conn.removeAllListeners('data');
         conn.resume();
         conn.end(buf);
-        setTimeout(() => destroyQuietly(conn), END_GRACE_MS).unref();
+        const timer = setTimeout(() => destroyQuietly(conn), END_GRACE_MS).unref();
+        conn.once('close', () => clearTimeout(timer));
         return;
       } catch {
         /* fall through */
@@ -471,7 +489,9 @@ export function runServer(opts) {
   // Internal http server: hosts /_control and /_data upgrades on the shared
   // port. The net listener feeds it raw sockets with emit('connection').
   // -----------------------------------------------------------------------
-  const wss = new WebSocketServer({ noServer: true });
+  const wss = new WebSocketServer({ noServer: true, clientTracking: false, perMessageDeflate: false });
+  const landingBody = Buffer.from(landingPage(domainRaw));
+  const pageNotFoundBody = Buffer.from(pages.pageNotFound());
   let internalServer = null;
 
   internalServer = http.createServer((req, res) => {
@@ -483,8 +503,8 @@ export function runServer(opts) {
     }
     if (pathname.startsWith('/_admin')) {
       if (!adminPanel) {
-        res.writeHead(404, PAGE_HEADERS);
-        res.end(pages.pageNotFound());
+        res.writeHead(404, { ...PAGE_HEADERS, 'Content-Length': pageNotFoundBody.length });
+        res.end(pageNotFoundBody);
         return;
       }
       void adminPanel.handle(req, res, pathname).catch(() => {
@@ -499,8 +519,8 @@ export function runServer(opts) {
       return;
     }
     if (pathname === '/') {
-      res.writeHead(200, PAGE_HEADERS);
-      res.end(landingPage(domainRaw));
+      res.writeHead(200, { ...PAGE_HEADERS, 'Content-Length': landingBody.length });
+      res.end(landingBody);
       return;
     }
     if (pathname === CONTROL_PATH || pathname === DATA_PATH) {
@@ -508,8 +528,8 @@ export function runServer(opts) {
       res.end('porthop: WebSocket upgrade required\n');
       return;
     }
-    res.writeHead(404, PAGE_HEADERS);
-    res.end(pages.pageNotFound());
+    res.writeHead(404, { ...PAGE_HEADERS, 'Content-Length': pageNotFoundBody.length });
+    res.end(pageNotFoundBody);
   });
   internalServer.on('clientError', (err, socket) => {
     try {
@@ -551,6 +571,9 @@ export function runServer(opts) {
       const token = auth.startsWith('Bearer ') ? auth.slice(7).trim() : '';
       if (!tunnel || tunnel.dead || !tokensMatch(token, tunnel.token)) {
         return rejectPlain(socket, 403, 'porthop: unknown tunnel or invalid token');
+      }
+      if (tunnel.idle.length >= MAX_POOL_PER_TUNNEL) {
+        return rejectPlain(socket, 429, 'porthop: tunnel socket pool is full');
       }
       wss.handleUpgrade(req, socket, head, (ws) => setupDataSocket(tunnel, ws));
       return;
@@ -621,7 +644,7 @@ export function runServer(opts) {
       if (triesLeft > 0) return acquireAndProxy(conn, tunnel, request, triesLeft - 1);
       return connEnd(conn, errors.unavailable());
     }
-    sendWsJson(tunnel.control, { type: 'need_more' });
+    sendWsText(tunnel.control, NEED_MORE_MSG);
     return startProxy(conn, tunnel, dataWs, request);
   }
 
@@ -630,16 +653,29 @@ export function runServer(opts) {
   // meanwhile, so body bytes wait in the kernel instead of being dropped.
   function waitForIdle(conn, tunnel, request, triesLeft) {
     let settled = false;
-    const timer = setTimeout(() => settle(null), WAIT_FOR_IDLE_MS);
     const waiter = {
       notify: null,
     };
+    const onVisitorClose = () => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      tunnel.waiters.delete(waiter);
+    };
+    const timer = setTimeout(() => settle(null), WAIT_FOR_IDLE_MS);
     const settle = (ws) => {
       if (settled) return undefined;
       settled = true;
       clearTimeout(timer);
+      conn.off('close', onVisitorClose);
       tunnel.waiters.delete(waiter);
-      if (conn.destroyed || conn.writableEnded) return terminateQuietly(ws);
+      if (conn.destroyed || conn.writableEnded) {
+        if (ws) {
+          if (ws.readyState === WebSocket.OPEN && !tunnel.dead) tunnel.poolPush(ws);
+          else terminateQuietly(ws);
+        }
+        return undefined;
+      }
       if (!ws) {
         return connEnd(conn, tunnel.dead ? errors.sessionEnded() : errors.unavailable());
       }
@@ -649,10 +685,11 @@ export function runServer(opts) {
         if (triesLeft > 0) return acquireAndProxy(conn, tunnel, request, triesLeft - 1);
         return connEnd(conn, errors.unavailable());
       }
-      sendWsJson(tunnel.control, { type: 'need_more' });
+      sendWsText(tunnel.control, NEED_MORE_MSG);
       return startProxy(conn, tunnel, ws, request);
     };
     waiter.notify = settle;
+    conn.once('close', onVisitorClose);
     tunnel.waiters.add(waiter);
   }
 
@@ -697,7 +734,7 @@ export function runServer(opts) {
     //  * local FIN (data socket read ends) flushes remaining bytes and ends
     //    the visitor, but only after bytes had reached the visitor,
     //  * abrupt close/error on either side destroys everything (no leaks).
-    const wsStream = createWebSocketStream(dataWs);
+    const wsStream = createWebSocketStream(dataWs, { highWaterMark: STREAM_HWM });
     // A terminated data socket does not always surface through the Duplex
     // stream events (ws creates it with emitClose: false), so watch the
     // WebSocket's own 'close' to guarantee the 502/teardown path runs.
@@ -824,7 +861,8 @@ export function runServer(opts) {
   function onPublicConnection(conn) {
     publicConns.add(conn);
     conn.setNoDelay(true);
-    const bufs = [];
+    let bufs = null;
+    let tail = null;
     let total = 0;
     let routed = false;
 
@@ -837,31 +875,7 @@ export function runServer(opts) {
       connEnd(conn, html408());
     });
 
-    const onData = (chunk) => {
-      if (routed) return;
-      // Binary prologue (a TLS ClientHello on the plain HTTP port, etc.) is
-      // not something we can parse or answer; drop it without preamble.
-      if (bufs.length === 0 && chunk.length > 0 && !isPlausibleHttpByte(chunk[0])) {
-        conn.destroy();
-        return;
-      }
-      bufs.push(chunk);
-      total += chunk.length;
-      if (total < 4) return;
-      const acc = Buffer.concat(bufs);
-      const sep = acc.indexOf('\r\n\r\n');
-      if (sep !== -1 && sep + 4 > REQUEST_HEAD_MAX) {
-        routed = true;
-        connEnd(conn, errors.tooLarge());
-        return;
-      }
-      if (sep === -1) {
-        if (total > REQUEST_HEAD_MAX) {
-          routed = true;
-          connEnd(conn, errors.tooLarge());
-        }
-        return;
-      }
+    const routeBuffered = (acc) => {
       routed = true;
       conn.setTimeout(0);
       conn.removeAllListeners('timeout');
@@ -880,6 +894,73 @@ export function runServer(opts) {
       } else {
         routePublic(conn, hostName, acc, info);
       }
+    };
+
+    const onData = (chunk) => {
+      if (routed) return;
+      // Binary prologue (a TLS ClientHello on the plain HTTP port, etc.) is
+      // not something we can parse or answer; drop it without preamble.
+      if (total === 0 && chunk.length > 0 && !isPlausibleHttpByte(chunk[0])) {
+        conn.destroy();
+        return;
+      }
+      // Fast path: the full request head arrived in the first packet (zero copy).
+      if (bufs === null) {
+        total = chunk.length;
+        const sep = total >= 4 ? chunk.indexOf(CRLF2) : -1;
+        if (sep !== -1) {
+          if (sep + 4 > REQUEST_HEAD_MAX) {
+            routed = true;
+            connEnd(conn, errors.tooLarge());
+            return;
+          }
+          routeBuffered(chunk);
+          return;
+        }
+        if (total > REQUEST_HEAD_MAX) {
+          routed = true;
+          connEnd(conn, errors.tooLarge());
+          return;
+        }
+        bufs = [chunk];
+        tail = total > 3 ? chunk.subarray(total - 3) : chunk;
+        return;
+      }
+
+      // Fragmented head: scan only the new chunk and 3-byte seam, concat once.
+      const prevLen = total;
+      bufs.push(chunk);
+      total += chunk.length;
+
+      let sep = -1;
+      if (tail.length > 0 && chunk.length > 0) {
+        const seam = Buffer.concat([tail, chunk.length > 3 ? chunk.subarray(0, 3) : chunk]);
+        const seamIdx = seam.indexOf(CRLF2);
+        if (seamIdx !== -1) sep = prevLen - tail.length + seamIdx;
+      }
+      if (sep === -1 && chunk.length >= 4) {
+        const inChunk = chunk.indexOf(CRLF2);
+        if (inChunk !== -1) sep = prevLen + inChunk;
+      }
+
+      if (sep !== -1) {
+        if (sep + 4 > REQUEST_HEAD_MAX) {
+          routed = true;
+          connEnd(conn, errors.tooLarge());
+          return;
+        }
+        const acc = Buffer.concat(bufs, total);
+        bufs = null;
+        tail = null;
+        routeBuffered(acc);
+        return;
+      }
+      if (total > REQUEST_HEAD_MAX) {
+        routed = true;
+        connEnd(conn, errors.tooLarge());
+        return;
+      }
+      tail = chunk.length >= 3 ? chunk.subarray(chunk.length - 3) : Buffer.concat([tail, chunk]).subarray(-3);
     };
     conn.on('data', onData);
   }
@@ -964,7 +1045,7 @@ export function runServer(opts) {
           /* raced with close */
         }
       }
-      for (let i = 0; i < pruned; i += 1) sendWsJson(c, { type: 'need_more' });
+      for (let i = 0; i < pruned; i += 1) sendWsText(c, NEED_MORE_MSG);
     }
   }, opts.pingIntervalMs ?? PING_INTERVAL_MS);
   pingTimer.unref();

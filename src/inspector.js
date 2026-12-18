@@ -311,13 +311,14 @@ class Side {
       this.keep(chunk);
       return;
     }
-    this.pending.push(chunk);
-    const joined = Buffer.concat(this.pending);
+    const joined = this.pending.length === 0 ? chunk : Buffer.concat([...this.pending, chunk]);
     const end = joined.indexOf(CRLF2);
     if (end === -1) {
       if (joined.length > HEAD_LIMIT) {
         this.headTooLarge = true;
         this.pending = [];
+      } else {
+        this.pending.push(chunk);
       }
       return;
     }

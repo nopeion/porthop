@@ -71,6 +71,8 @@ test('serve never hands out hidden files or anything outside the folder', async 
     return t.skip('symbolic links are not available here');
   }
   assert.equal((await get(server.port, '/link.txt')).status, 404, 'a link out of the folder is not followed');
+  const listing = await get(server.port, '/');
+  assert.doesNotMatch(listing.body, /link\.txt/, 'a link out of the folder is not listed');
   return undefined;
 });
 

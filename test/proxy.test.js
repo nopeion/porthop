@@ -260,3 +260,39 @@ test('the bare domain shows a landing page, and unknown addresses get readable 4
   assert.match(missing, /&lt;b&gt;x&lt;\/b&gt;\.proxy\.test/, 'the host is escaped');
   assert.match(missing, /Content-Security-Policy: default-src 'none'/);
 });
+
+test('fragmented request heads across the header terminator are routed cleanly', async (t) => {
+  const { port } = await tunnel(t);
+  const data = await openDataSocket(port, TOKEN, 'framing');
+  const v = visitor(port);
+  for (const part of ['G', 'ET /split HTTP/1.1\r\nHost: fr', 'aming.proxy.test\r\n\r', '\n']) {
+    v.write(part);
+    await sleep(10);
+  }
+  await waitFor(() => data.received().includes('\r\n\r\n'), 'the reassembled request');
+  assert.equal(
+    data.received().toString('latin1'),
+    'GET /split HTTP/1.1\r\nHost: framing.proxy.test\r\nConnection: close\r\n\r\n',
+  );
+  data.send(response('split-ok'));
+  data.close();
+  assert.ok((await v.ended).toString('latin1').endsWith('split-ok'));
+});
+
+test('a visitor that disconnects while waiting does not burn the next pooled data socket', async (t) => {
+  const { port, server } = await tunnel(t);
+  const abandoned = visitor(port);
+  abandoned.write('GET /gone HTTP/1.1\r\nHost: framing.proxy.test\r\n\r\n');
+  await waitFor(() => server.registry.get('framing')?.waiters.size === 1, 'visitor enters wait queue');
+  abandoned.resetAndDestroy();
+  await waitFor(() => server.registry.get('framing')?.waiters.size === 0, 'abandoned waiter is cleared');
+
+  const data = await openDataSocket(port, TOKEN, 'framing');
+  await waitFor(() => server.registry.get('framing')?.idle.length === 1, 'fresh socket stays in pool');
+  const live = visitor(port);
+  live.write('GET /live HTTP/1.1\r\nHost: framing.proxy.test\r\n\r\n');
+  await waitFor(() => data.received().includes('/live'), 'live request uses the intact socket');
+  data.send(response('alive'));
+  data.close();
+  assert.ok((await live.ended).toString('latin1').endsWith('alive'));
+});

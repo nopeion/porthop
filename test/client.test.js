@@ -289,3 +289,13 @@ test('porthop serve shares a folder through the tunnel', async (t) => {
   assert.equal((await get(port, `${url}/hello.txt`)).body, 'shared file');
   assert.equal((await get(port, `${url}/.env`)).status, 404);
 });
+
+test('--ttl 30d does not overflow setTimeout and close immediately', async (t) => {
+  const appPort = await echoApp(t, '127.0.0.1');
+  const { port } = await startServer(t, { tokens: { [TOKEN]: { name: 'client', subdomain: 'longttl' } } });
+  const client = startClient(t, port, [String(appPort), '--no-inspect', '--ttl', '30d']);
+  const url = await readyUrl(client);
+  const response = await get(port, `${url}/ok`);
+  assert.equal(response.status, 200);
+  assert.doesNotMatch(client.output(), /TimeoutOverflowWarning|time limit of --ttl/);
+});

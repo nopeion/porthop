@@ -63,7 +63,7 @@ export async function startStaticServer(folder) {
 
   const server = http.createServer((req, res) => {
     handle(root, req, res).catch(() => {
-      if (!res.headersSent) send(res, 500, pages.pageNotFound());
+      if (!res.headersSent) send(res, 500, pages.serverError());
       else res.destroy();
     });
   });
@@ -112,7 +112,7 @@ async function handle(root, req, res) {
       sendFile(req, res, index);
       return;
     }
-    send(res, 200, await listing(target.path, url.pathname));
+    send(res, 200, await listing(root, target.path, url.pathname));
     return;
   }
   if (!target.stat.isFile()) {
@@ -151,27 +151,27 @@ function sendFile(req, res, file) {
     res.end();
     return;
   }
-  fs.createReadStream(file.path).on('error', () => res.destroy()).pipe(res);
+  const stream = fs.createReadStream(file.path);
+  res.once('close', () => stream.destroy());
+  stream.on('error', () => res.destroy()).pipe(res);
 }
 
-async function listing(directory, urlPath) {
-  const entries = (await fs.promises.readdir(directory, { withFileTypes: true }))
-    .filter((entry) => !entry.name.startsWith('.'))
-    .sort((a, b) => (b.isDirectory() - a.isDirectory()) || a.name.localeCompare(b.name));
-  const rows = [];
-  for (const entry of entries) {
-    const isDir = entry.isDirectory();
-    let size = '';
-    if (!isDir) {
-      try {
-        size = formatSize((await fs.promises.stat(path.join(directory, entry.name))).size);
-      } catch {
-        continue;
-      }
-    }
-    const name = `${entry.name}${isDir ? '/' : ''}`;
-    rows.push(`<li><a href="${escapeHtml(encodeURIComponent(entry.name) + (isDir ? '/' : ''))}">${escapeHtml(name)}</a><span class="size">${size}</span></li>`);
+async function listing(root, directory, urlPath) {
+  const names = (await fs.promises.readdir(directory)).filter((name) => !name.startsWith('.'));
+  const items = [];
+  for (const name of names) {
+    const resolved = await resolveInside(root, path.join(directory, name));
+    if (!resolved) continue;
+    const isDir = resolved.stat.isDirectory();
+    if (!isDir && !resolved.stat.isFile()) continue;
+    items.push({ name, isDir, size: isDir ? '' : formatSize(resolved.stat.size) });
   }
+  items.sort((a, b) => (Number(b.isDir) - Number(a.isDir)) || a.name.localeCompare(b.name));
+  const rows = items.map(({ name, isDir, size }) => {
+    const label = `${name}${isDir ? '/' : ''}`;
+    const href = encodeURIComponent(name) + (isDir ? '/' : '');
+    return `<li><a href="${escapeHtml(href)}">${escapeHtml(label)}</a><span class="size">${size}</span></li>`;
+  });
   const up = urlPath === '/' ? '' : '<li><a href="../">../</a><span class="size"></span></li>';
   return document({
     title: `${urlPath} · porthop`,

@@ -65,6 +65,21 @@ test('rejects unsupported host-header modes in the CLI', async () => {
   assert.equal(code, 1);
 });
 
+test('prints usage and exits 0 when run with no arguments', async () => {
+  const cliPath = fileURLToPath(new URL('../bin/porthop.js', import.meta.url));
+  const child = spawn(process.execPath, [cliPath], {
+    stdio: ['ignore', 'pipe', 'pipe'],
+  });
+  let stdout = '';
+  let stderr = '';
+  child.stdout.on('data', (chunk) => { stdout += chunk; });
+  child.stderr.on('data', (chunk) => { stderr += chunk; });
+  const [code] = await once(child, 'exit');
+  assert.equal(code, 0);
+  assert.match(stdout, /Usage/);
+  assert.equal(stderr, '');
+});
+
 test('stores client config with private permissions on Unix', async (t) => {
   if (process.platform === 'win32') return t.skip('Windows permissions use ACLs');
   const home = path.join(tempDir, 'config-home');

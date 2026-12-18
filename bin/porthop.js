@@ -11,7 +11,7 @@ if (process.argv.includes('--version') || process.argv.includes('-v')) {
   process.exit(0);
 }
 
-if (process.argv.includes('--help') || process.argv.includes('-h') || process.argv.length <= 1) {
+if (process.argv.includes('--help') || process.argv.includes('-h') || process.argv.length <= 2) {
   printUsage();
   process.exit(0);
 }
@@ -171,7 +171,16 @@ function cmdServe(argv) {
   Promise.all([import('../src/serve.js'), import('../src/client.js')])
     .then(async ([{ startStaticServer }, { runHttpTunnel }]) => {
       const site = await startStaticServer(folder);
-      runHttpTunnel(`127.0.0.1:${site.port}`, { ...tunnelOptions(values), targetLabel: `folder ${folder}` });
+      try {
+        runHttpTunnel(`127.0.0.1:${site.port}`, {
+          ...tunnelOptions(values),
+          targetLabel: `folder ${folder}`,
+          onStop: () => site.close(),
+        });
+      } catch (err) {
+        site.close();
+        throw err;
+      }
     })
     .catch((err) => fail(String(err.message ?? err)));
 }

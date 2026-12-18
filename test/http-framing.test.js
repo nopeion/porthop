@@ -11,6 +11,7 @@ import {
   targetLabel,
   parseAllowList,
   parseDuration,
+  rewriteHostHeader,
   tokensMatch,
   validateBasicAuth,
   visitorAddress,
@@ -172,4 +173,13 @@ test('parseDuration reads 90s, 30m, 2h, 1h30m and 1d', () => {
   assert.equal(parseDuration('1d'), 86_400_000);
   assert.throws(() => parseDuration('5s'), /between 10s and 30d/);
   assert.throws(() => parseDuration('2 hours'), /not a duration/);
+});
+
+test('rewriteHostHeader rewrites only the request head and leaves body bytes intact', () => {
+  const body = Buffer.from([0x00, 0xff, 0x0a, ...Buffer.from('host: untouched.example\r\n')]);
+  const raw = Buffer.concat([Buffer.from('POST /x HTTP/1.1\r\nHost: pub.example\r\nContent-Length: 28\r\n\r\n', 'latin1'), body]);
+  const rewritten = rewriteHostHeader(raw, 'localhost:3000');
+  const sep = rewritten.indexOf('\r\n\r\n');
+  assert.equal(rewritten.subarray(0, sep).toString('latin1'), 'POST /x HTTP/1.1\r\nhost: localhost:3000\r\nContent-Length: 28');
+  assert.deepEqual(rewritten.subarray(sep + 4), body);
 });

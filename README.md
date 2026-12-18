@@ -1,11 +1,17 @@
-# porthop
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="./.github/logo-dark.svg" />
+  <source media="(prefers-color-scheme: light)" srcset="./.github/logo-light.svg" />
+  <img src="./.github/logo-light.svg" alt="porthop" height="54" />
+</picture>
 
-[![test](https://github.com/nopeion/porthop/actions/workflows/test.yml/badge.svg)](https://github.com/nopeion/porthop/actions/workflows/test.yml)
-[![npm](https://img.shields.io/npm/v/porthop)](https://www.npmjs.com/package/porthop)
+[![npm version](https://img.shields.io/npm/v/porthop?style=flat-square&color=10b981)](https://www.npmjs.com/package/porthop)
+[![npm downloads](https://img.shields.io/npm/dm/porthop?style=flat-square&color=0ea5e9)](https://www.npmjs.com/package/porthop)
+[![dependencies](https://img.shields.io/badge/dependencies-1_(ws)-brightgreen?style=flat-square)](https://www.npmjs.com/package/porthop?activeTab=dependencies)
+[![CI](https://img.shields.io/github/actions/workflow/status/nopeion/porthop/test.yml?branch=main&style=flat-square&label=CI)](https://github.com/nopeion/porthop/actions/workflows/test.yml)
+[![Node.js](https://img.shields.io/node/v/porthop?style=flat-square)](https://nodejs.org)
+[![License: MIT](https://img.shields.io/badge/license-MIT-yellow?style=flat-square)](https://github.com/nopeion/porthop/blob/main/LICENSE)
 
-Share a local app over HTTPS from your own server. porthop is a small,
-self-hosted alternative to ngrok: a server on your VPS, one command on your
-computer, and a single runtime dependency.
+> Share a local app over HTTPS from your own server. porthop is a small, self-hosted alternative to ngrok: a server on your VPS, one command on your computer, and a single runtime dependency (`ws`).
 
 ```sh
 npx porthop 3000

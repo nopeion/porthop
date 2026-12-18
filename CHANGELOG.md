@@ -4,7 +4,7 @@ Notable changes to porthop. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and versions follow
 [Semantic Versioning](https://semver.org/).
 
-## [1.2.0] - 2026-12-14
+## [1.2.0] - 2026-12-18
 
 ### Added
 
@@ -17,8 +17,31 @@ Notable changes to porthop. The format follows
   terminals that support links. `--no-copy` turns copying off.
 - The inspector copies any request as a cURL command.
 
+### Fixed
+
+- Running `porthop` with no arguments now prints usage and exits `0` instead of
+  reporting `unknown command "undefined"`.
+- `--ttl` durations longer than 24 days (up to `30d`) no longer overflow
+  Node's 32-bit timer limit and close immediately.
+- `porthop serve` hides symlinks pointing outside the shared folder from
+  directory listings, returns a real `500` page on internal errors, destroys
+  aborted file streams promptly, and closes its local server on shutdown.
+- Visitors that disconnect while waiting for a pooled socket cancel their wait
+  entry instead of consuming the next fresh data socket.
+- Idle `/_data` sockets per tunnel are capped so a misbehaving client cannot
+  open unbounded connections.
+- Client logs and the inspector read the last `X-Forwarded-For` entry (matching
+  the server's proxy-trusted visitor address).
+
 ### Changed
 
+- Hot-path proxy performance and resource usage improvements: zero-copy
+  single-packet HTTP head sniffing with linear fragmented-head buffering,
+  single-pass header validation, pre-rendered static error and landing pages,
+  64 KiB WebSocket stream buffers, LIFO idle socket reuse, disabled
+  `perMessageDeflate` extension negotiation and unused `ws` client tracking,
+  and immediate cleanup of error-response grace timers on socket close.
+- Updated `ws` to `8.23.3`.
 - New pages in one light and dark style: a home page on the server's domain
   instead of version text, clearer error pages that name the address, a
   redesigned owner panel and inspector, and folder listings for

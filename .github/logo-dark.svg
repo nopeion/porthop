@@ -1,0 +1,13 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="248" height="72" viewBox="0 0 248 72" fill="none">
+  <defs>
+    <linearGradient id="porthopDark" x1="120" y1="12" x2="235" y2="58" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#34D399"/>
+      <stop offset="100%" stop-color="#38BDF8"/>
+    </linearGradient>
+  </defs>
+  <rect x="2" y="21" width="26" height="26" rx="6" fill="url(#porthopDark)"/>
+  <path d="M10 34H20M16 29L21 34L16 39" stroke="#09090B" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"/>
+  <text x="40" y="51" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', 'Helvetica Neue', Arial, sans-serif" font-size="52" letter-spacing="-1.6">
+    <tspan fill="#F4F4F5" font-weight="300">port</tspan><tspan fill="url(#porthopDark)" font-weight="600">hop</tspan>
+  </text>
+</svg>

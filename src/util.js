@@ -131,8 +131,10 @@ export function parsePortOrZero(value, label = 'port') {
 // HTTP head parsing. Works on raw bytes so it can be applied uniformly to the
 // first buffered chunk of a proxied connection and on the client side.
 // ---------------------------------------------------------------------------
+const CRLF2 = Buffer.from('\r\n\r\n');
+
 export function parseRequestHead(buf) {
-  const sep = buf.indexOf('\r\n\r\n');
+  const sep = buf.indexOf(CRLF2);
   if (sep === -1) return null;
   const headText = buf.latin1Slice(0, sep);
   const lineEnd = headText.indexOf('\r\n');
@@ -170,7 +172,7 @@ const TOKEN_RE = /^[!#$%&'*+.^_`|~0-9A-Za-z-]+$/;
 const REQUEST_LINE_RE = /^([!#$%&'*+.^_`|~0-9A-Za-z-]+) (\S+) HTTP\/1\.([01])$/;
 
 export function inspectRequestHead(buf) {
-  const sep = buf.indexOf('\r\n\r\n');
+  const sep = buf.indexOf(CRLF2);
   if (sep === -1) return null;
   const headLength = sep + 4;
   const fail = (reason) => ({ ok: false, reason, headLength });
@@ -182,37 +184,65 @@ export function inspectRequestHead(buf) {
   if (!m) return fail('malformed request line');
 
   const fields = [];
+  let host = '';
+  let hostCount = 0;
+  let hasUpgrade = false;
+  let connectionHasUpgrade = false;
+  let transferCodings = null;
+  let contentLength = null;
+  let contentLengthInvalid = false;
+
   for (let i = 1; i < lines.length; i += 1) {
     const raw = lines[i];
     if (raw[0] === ' ' || raw[0] === '\t') return fail('obsolete header line folding');
     const colon = raw.indexOf(':');
     if (colon <= 0 || !TOKEN_RE.test(raw.slice(0, colon))) return fail('malformed header line');
-    fields.push({ raw, name: raw.slice(0, colon).toLowerCase(), value: raw.slice(colon + 1).trim() });
-  }
-  const values = (name) => fields.filter((field) => field.name === name).map((field) => field.value);
+    const name = raw.slice(0, colon).toLowerCase();
+    const value = raw.slice(colon + 1).trim();
+    fields.push({ raw, name, value });
 
-  const hosts = values('host');
-  if (hosts.length !== 1 || hosts[0] === '') {
-    return fail(hosts.length > 1 ? 'more than one Host header' : 'missing Host header');
+    if (name === 'host') {
+      hostCount += 1;
+      host = value;
+    } else if (name === 'upgrade') {
+      hasUpgrade = true;
+    } else if (name === 'connection') {
+      if (!connectionHasUpgrade && tokenListContains(value, 'upgrade')) connectionHasUpgrade = true;
+    } else if (name === 'transfer-encoding') {
+      for (const part of value.split(',')) {
+        const coding = part.trim().toLowerCase();
+        if (coding) {
+          if (!transferCodings) transferCodings = [];
+          transferCodings.push(coding);
+        }
+      }
+    } else if (name === 'content-length') {
+      if (!/^\d{1,15}$/.test(value)) {
+        contentLengthInvalid = true;
+      } else {
+        const parsed = Number(value);
+        if (contentLength === null) contentLength = parsed;
+        else if (contentLength !== parsed) contentLengthInvalid = true;
+      }
+    }
+  }
+
+  if (hostCount !== 1 || host === '') {
+    return fail(hostCount > 1 ? 'more than one Host header' : 'missing Host header');
   }
   const method = m[1];
-  const upgrade = method === 'CONNECT'
-    || (values('upgrade').length > 0 && tokenList(values('connection')).includes('upgrade'));
+  const upgrade = method === 'CONNECT' || (hasUpgrade && connectionHasUpgrade);
 
-  const transferCodings = tokenList(values('transfer-encoding'));
-  const lengths = values('content-length');
   let bodyMode = 'none';
-  let contentLength = 0;
-  if (transferCodings.length > 0) {
-    if (lengths.length > 0) return fail('both Transfer-Encoding and Content-Length');
+  let resolvedLength = 0;
+  if (transferCodings && transferCodings.length > 0) {
+    if (contentLength !== null || contentLengthInvalid) return fail('both Transfer-Encoding and Content-Length');
     if (transferCodings.at(-1) !== 'chunked') return fail('unsupported Transfer-Encoding');
     bodyMode = 'chunked';
-  } else if (lengths.length > 0) {
-    if (!lengths.every((value) => /^\d{1,15}$/.test(value)) || new Set(lengths.map(Number)).size !== 1) {
-      return fail('invalid Content-Length');
-    }
-    contentLength = Number(lengths[0]);
-    if (contentLength > 0) bodyMode = 'length';
+  } else if (contentLength !== null || contentLengthInvalid) {
+    if (contentLengthInvalid) return fail('invalid Content-Length');
+    resolvedLength = contentLength;
+    if (resolvedLength > 0) bodyMode = 'length';
   }
 
   return {
@@ -220,12 +250,12 @@ export function inspectRequestHead(buf) {
     method,
     target: m[2],
     version: `1.${m[3]}`,
-    host: hosts[0],
+    host,
     requestLine,
     fields,
     upgrade,
     bodyMode,
-    contentLength,
+    contentLength: resolvedLength,
     headLength,
   };
 }
@@ -234,8 +264,11 @@ export function headerValue(info, name) {
   return info.fields.find((field) => field.name === name)?.value;
 }
 
-function tokenList(list) {
-  return list.flatMap((value) => value.split(',')).map((token) => token.trim().toLowerCase()).filter(Boolean);
+function tokenListContains(value, wanted) {
+  for (const part of value.split(',')) {
+    if (part.trim().toLowerCase() === wanted) return true;
+  }
+  return false;
 }
 
 // The head forwarded into the tunnel: byte-for-byte the visitor's head, except
@@ -489,29 +522,39 @@ export function subdomainFromHost(hostHeader, baseDomain) {
   return undefined;
 }
 
+const HOST_HEADER_RE = /(\r\n|\n|^)host:[ \t]*[^\r\n]*/i;
+
 export function rewriteHostHeader(chunk, hostValue) {
-  const text = chunk.latin1Slice(0, chunk.length);
-  const re = /(\r\n|\n|^)host:[ \t]*[^\r\n]*/i;
-  if (!re.test(text)) return chunk;
-  return Buffer.from(text.replace(re, `$1host: ${hostValue}`), 'latin1');
+  const sep = chunk.indexOf(CRLF2);
+  const headEnd = sep === -1 ? chunk.length : sep + 4;
+  const text = chunk.latin1Slice(0, headEnd);
+  if (!HOST_HEADER_RE.test(text)) return chunk;
+  const rewritten = Buffer.from(text.replace(HOST_HEADER_RE, `$1host: ${hostValue}`), 'latin1');
+  return headEnd === chunk.length ? rewritten : Buffer.concat([rewritten, chunk.subarray(headEnd)]);
 }
 
 // ---------------------------------------------------------------------------
 // Responses written straight onto raw sockets (public side has no http.Server).
+// Static pages are built once and reused directly without per-request copying.
 // ---------------------------------------------------------------------------
+function cachedResponse(build) {
+  let buf = null;
+  return () => (buf ??= build());
+}
+
 export const errors = {
-  badRequest: () => rawPageResponse(400, 'Bad Request', pages.badRequest()),
-  authRequired: () => rawPageResponse(401, 'Unauthorized', pages.authRequired(), [
+  badRequest: cachedResponse(() => rawPageResponse(400, 'Bad Request', pages.badRequest())),
+  authRequired: cachedResponse(() => rawPageResponse(401, 'Unauthorized', pages.authRequired(), [
     'WWW-Authenticate: Basic realm="porthop", charset="UTF-8"',
-  ]),
-  forbidden: () => rawPageResponse(403, 'Forbidden', pages.forbidden()),
+  ])),
+  forbidden: cachedResponse(() => rawPageResponse(403, 'Forbidden', pages.forbidden())),
   notFound: (host) => rawPageResponse(404, 'Not Found', pages.notFound(host)),
-  timeout: () => rawPageResponse(408, 'Request Timeout', pages.timeout()),
-  tooMany: () => rawPageResponse(429, 'Too Many Requests', pages.tooMany()),
-  tooLarge: () => rawPageResponse(431, 'Request Header Fields Too Large', pages.tooLarge()),
-  badGateway: () => rawPageResponse(502, 'Bad Gateway', pages.badGateway()),
-  sessionEnded: () => rawPageResponse(502, 'Bad Gateway', pages.sessionEnded()),
-  unavailable: () => rawPageResponse(503, 'Service Unavailable', pages.unavailable()),
+  timeout: cachedResponse(() => rawPageResponse(408, 'Request Timeout', pages.timeout())),
+  tooMany: cachedResponse(() => rawPageResponse(429, 'Too Many Requests', pages.tooMany())),
+  tooLarge: cachedResponse(() => rawPageResponse(431, 'Request Header Fields Too Large', pages.tooLarge())),
+  badGateway: cachedResponse(() => rawPageResponse(502, 'Bad Gateway', pages.badGateway())),
+  sessionEnded: cachedResponse(() => rawPageResponse(502, 'Bad Gateway', pages.sessionEnded())),
+  unavailable: cachedResponse(() => rawPageResponse(503, 'Service Unavailable', pages.unavailable())),
 };
 
 

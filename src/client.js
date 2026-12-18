@@ -38,6 +38,8 @@ const RECONNECT_MAX_MS = 30_000;
 const UI_REFRESH_MS = 150; // banner redraw coalescing
 const IDLE_REPLACE_COOLDOWN_MS = 500; // dampens replacement loops on breakage
 const LOG_RESYNC_LIMIT = 400; // sanity cap for lines re-printed under the banner
+const STREAM_HWM = 64 * 1024; // 64 KiB stream window reduces backpressure churn
+const MAX_TIMEOUT_MS = 2_147_483_647; // Node setTimeout signed 32-bit cap (~24.85d)
 // The server pings every 20s. Without a ping for this long the connection is
 // dead even if TCP has not noticed (a laptop that slept, a changed network),
 // and the client reconnects instead of showing "connected" forever.
@@ -69,8 +71,11 @@ class Client {
   constructor(target, opts, cfg) {
     this.target = target;
     this.targetLabel = opts.targetLabel ?? targetLabel(target);
+    this.rewrittenHost = opts.hostHeader ? targetHostHeader(target) : null;
+    this.onStop = typeof opts.onStop === 'function' ? opts.onStop : null;
     this.opts = opts;
     this.token = String(cfg.authtoken);
+    this.authHeaders = { Authorization: `Bearer ${this.token}` };
     this.scheme = opts.insecure ? 'ws' : 'wss';
     this.baseUrl = `${this.scheme}://${cfg.server}`;
     this.subdomain = opts.subdomain ?? undefined; // re-registered on reconnect
@@ -111,14 +116,20 @@ class Client {
     this.sigHandler = () => this.stop();
     process.on('SIGINT', this.sigHandler);
     process.on('SIGTERM', this.sigHandler);
-    if (this.closesAt) {
-      this.ttlTimer = setTimeout(() => {
-        ui.log(colorize(ansi.gray, `time limit of --ttl ${this.opts.ttl} reached; closing the tunnel`));
-        this.stop();
-      }, this.opts.ttlMs);
-    }
+    if (this.closesAt) this.scheduleTtl();
     this.connect();
     return this;
+  }
+
+  scheduleTtl() {
+    if (!this.closesAt || this.stopping) return;
+    const remaining = this.closesAt - Date.now();
+    if (remaining <= 0) {
+      ui.log(colorize(ansi.gray, `time limit of --ttl ${this.opts.ttl} reached; closing the tunnel`));
+      this.stop();
+      return;
+    }
+    this.ttlTimer = setTimeout(() => this.scheduleTtl(), Math.min(remaining, MAX_TIMEOUT_MS));
   }
 
   // ----- control channel ---------------------------------------------------
@@ -129,7 +140,8 @@ class Client {
     ui.schedule();
 
     const ws = new WebSocket(`${this.baseUrl}/_control`, {
-      headers: { Authorization: `Bearer ${this.token}` },
+      headers: this.authHeaders,
+      perMessageDeflate: false,
     });
     this.control = ws;
 
@@ -341,6 +353,11 @@ class Client {
       /* not installed */
     }
     this.inspector?.stop();
+    try {
+      this.onStop?.();
+    } catch {
+      /* already closed */
+    }
     if (!quiet) ui.log(colorize(ansi.gray, 'stopped. Sockets closed, tunnel deregistered'));
     process.exitCode = exitCode;
     setTimeout(() => process.exit(), 500).unref();
@@ -378,13 +395,13 @@ class Client {
       ws: null,
       stream: null,
       local: null,
-      headChunk: null,
       meta: null,
       t0: 0,
     };
     const url = `${this.baseUrl}/_data?tunnel=${encodeURIComponent(this.subdomain)}`;
     const ws = new WebSocket(url, {
-      headers: { Authorization: `Bearer ${this.token}` },
+      headers: this.authHeaders,
+      perMessageDeflate: false,
     });
     entry.ws = ws;
     this.sockets.set(ws, entry);
@@ -396,7 +413,7 @@ class Client {
       ui.schedule();
       // From here on the stream owns all binary traffic; ws 'message'
       // events will no longer fire.
-      const stream = createWebSocketStream(ws);
+      const stream = createWebSocketStream(ws, { highWaterMark: STREAM_HWM });
       entry.stream = stream;
       stream.on('error', () => terminateQuietly(ws));
       stream.on('drain', () => {
@@ -444,19 +461,23 @@ class Client {
     ui.schedule();
 
     const parsed = parseRequestHead(chunk);
+    const forwarded = parsed?.headers.get('x-forwarded-for');
+    const remote = (forwarded ? forwarded.split(',').at(-1).trim() : '')
+      || parsed?.headers.get('x-real-ip')
+      || '-';
     const meta = {
       time: hhmmss(),
       method: (parsed?.method ?? '?').slice(0, 16),
       path: parsed?.target ?? '?',
       status: null,
       duration: null,
-      remote: (parsed?.headers.get('x-forwarded-for') ?? '').split(',')[0].trim() || '-',
+      remote,
     };
     entry.meta = meta;
     entry.record = this.inspector?.record({ remote: meta.remote }) ?? null;
 
-    entry.headChunk = this.opts.hostHeader
-      ? rewriteHostHeader(chunk, targetHostHeader(this.target))
+    const headChunk = this.rewrittenHost
+      ? rewriteHostHeader(chunk, this.rewrittenHost)
       : chunk;
 
     const local = this.dialLocal();
@@ -503,7 +524,7 @@ class Client {
     });
 
     try {
-      this.writeLocal(entry, entry.headChunk);
+      this.writeLocal(entry, headChunk);
     } catch {
       terminateQuietly(entry.ws);
     }
