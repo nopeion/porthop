@@ -1,7 +1,7 @@
 {
   "name": "porthop",
   "version": "1.2.0",
-  "description": "A minimal, self-hosted ngrok: expose localhost over HTTPS from your own VPS. One dependency (ws).",
+  "description": "Minimal ngrok alternative to expose localhost over HTTPS from your own VPS.",
   "type": "module",
   "bin": {
     "porthop": "bin/porthop.js"
